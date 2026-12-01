@@ -20,14 +20,20 @@ for V in 17 18 19; do
 done
 make check-ascii
 doc/build-html.sh          # the SGML must render with no errors
+
+# and the Nix flake, which builds pg_pure against nixpkgs' servers:
+for V in 17 18 19; do
+  nix build ./nix#checks.x86_64-linux.installcheck-pg$V
+done
 ```
 
 `ci/gate.sh` builds pg_pure, runs both regression suites (`pg_pureu`,
 `pg_pure`) and the TAP suite (`t/*.pl`) with `jit=on` and
 `pg_pure.using='math gsl::linalg'`, and fails if the server log has any
-`terminated by signal` line.  A release where every case did not actually run
-its own Pure code is not qualified; check the output, do not trust an exit code
-(ROADMAP rule 1).
+`terminated by signal` line.  The flake checks run both regression suites
+against nixpkgs' PostgreSQL with its llvmjit live.  A release where every
+case did not actually run its own Pure code is not qualified; check the
+output, do not trust an exit code (ROADMAP rule 1).
 
 ## Cut a release
 
