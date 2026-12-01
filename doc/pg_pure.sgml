@@ -179,9 +179,10 @@ make install          # installs libpure.so + headers + the prelude under $HOME/
     <literal>apt install llvm-21-dev clang-21 libgmp-dev libmpfr-dev
     libreadline-dev</literal>.  The add-on Pure modules
     (<xref linkend="pgpure-modules"/>) are built and installed alongside
-    libpure by the same process; a Nix package
-    (<filename>nix/flake.nix</filename>) builds libpure and the modules
-    together.
+    libpure by the same process; a Nix flake
+    (<filename>nix/flake.nix</filename>) builds libpure, the modules and
+    pg_pure itself for PostgreSQL 17, 18 and 19
+    (<literal>nix build 'github:gburd/pg_pure?dir=nix#pg_pure-pg19'</literal>).
    </para>
   </formalpara>
 

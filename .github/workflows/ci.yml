@@ -167,3 +167,26 @@ jobs:
             PURELIB="$HOME/pure/lib/pure" \
             LD_LIBRARY_PATH="$HOME/pure/lib" \
             prove t/*.pl
+
+  # The Nix flake (nix/): build pg_pure for PostgreSQL 17, 18 and 19 against
+  # nixpkgs' servers and run both regression suites with the server's own
+  # LLVM JIT live in the same backend.  Runs here so a stale lock or a broken
+  # derivation fails CI instead of surfacing for the first user who tries it.
+  nix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["17", "18", "19"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v27
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - name: Evaluate every flake output
+        run: nix flake check --no-build ./nix
+      - name: Build pg_pure-pg${{ matrix.pg }} and run its installcheck
+        run: |
+          nix build --print-build-logs ./nix#checks.x86_64-linux.installcheck-pg${{ matrix.pg }}
+          cat result/installcheck.out

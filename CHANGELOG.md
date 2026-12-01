@@ -4,6 +4,32 @@ All notable changes to pg_pure are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions are
 [semantic](https://semver.org/).
 
+## [0.12.1] - 2026-12-01
+
+### Added
+- **The Nix flake builds pg_pure for PostgreSQL 17, 18 and 19.**  Until now
+  `nix/flake.nix` built only libpure and the Pure modules; a Nix user still
+  had to build pg_pure by hand.  It now has `packages.pg_pure-pg17`,
+  `pg_pure-pg18` and `pg_pure-pg19`, each built with PGXS against nixpkgs'
+  server of that major and laid out for `postgresql_NN.withPackages`.
+- `checks.installcheck-pg17/18/19` run both regression suites against each
+  package with `jit = on` and the server's llvmjit installed.  A check fails on
+  a backend crash in the server log, and also when the server's JIT did not
+  actually run (nixpkgs ships llvmjit in a separate `jit` output; without it
+  `jit = on` is a silent no-op and the coexistence check would prove nothing).
+- A `nix` CI job evaluates the flake and runs the three checks, so a stale
+  lock or a broken derivation fails CI.
+
+### Changed
+- The flake's nixpkgs lock moves to a revision with PostgreSQL 17.12, 18.7 and
+  19.0.  The previous lock carried 19rc1.
+
+### Notes
+- The flake does not run the TAP suite: nixpkgs' PostgreSQL ships without the
+  `PostgreSQL::Test` harness.  `ci/gate.sh` runs it against the PGDG packages.
+- The server needs `PURELIB` pointing at the flake's module directory for
+  `using gsl::linalg` and the other modules; the prelude loads without it.
+
 ## [0.12.0] - 2026-11-24
 
 ### Fixed

@@ -217,6 +217,20 @@ Then, in a database, as a superuser:
 CREATE EXTENSION pg_pureu;
 ```
 
+### With Nix
+
+The flake in `nix/` builds libpure, the vetted modules and pg_pure itself for
+PostgreSQL 17, 18 and 19 from nixpkgs, so you skip the libpure build above:
+
+```sh
+nix build 'github:gburd/pg_pure?dir=nix#pg_pure-pg19'   # or -pg17, -pg18
+```
+
+Each package is laid out for nixpkgs' `postgresql_NN.withPackages`.  Set
+`PURELIB` in the server's environment to the flake's
+`pure-with-modules`/`lib/pure` so `using gsl::linalg` and the other modules
+resolve; `nix/README.md` has the details and the per-major checks.
+
 For low per-call latency, preload the interpreter in the postmaster so backends
 inherit it (otherwise the first call in each new backend pays a one-time cost,
 see Performance):
@@ -334,8 +348,9 @@ triggers (BEFORE/AFTER, ROW/STATEMENT, on INSERT/UPDATE/DELETE and TRUNCATE;
 the body sees `new`, `old` and `tg`), the
 validator, preload warm-up, the vetted add-on Pure modules (`gsl`,
 `gsl::linalg`, `mpfr`, `dict`, `rational`), and a compiled
-`gsl::linalg::cholesky_solve` SPD solve. A Nix package builds libpure
-and the modules; a TAP suite covers the JIT+Pure crash matrix, cancel,
+`gsl::linalg::cholesky_solve` SPD solve. A Nix flake builds libpure, the
+modules and pg_pure for PostgreSQL 17/18/19; a TAP suite covers the JIT+Pure
+crash matrix, cancel,
 concurrency and bounded memory. PostgreSQL 17/18/19 pass both regression
 suites with `jit=on` and zero crashes.
 

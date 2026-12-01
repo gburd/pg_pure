@@ -101,7 +101,10 @@ of them -- the Nix package (2.A), the TAP suite (2.B) and parameterized SPI
       builds libpure from the fork (LLVM 21, GMP/MPFR) and pure-gsl, exposes
       `libpure`, `pure-gsl`, `pure-with-modules` (the default) and a devShell;
       `nix flake check` passes. A host no longer maintains a bespoke LLVM
-      build. See `nix/README.md`.
+      build. See `nix/README.md`. As of 0.12.1 the flake also builds pg_pure
+      itself for PostgreSQL 17, 18 and 19 (`pg_pure-pg17/18/19`) on a nixpkgs
+      with 19.0 GA, and `checks.installcheck-pgNN` runs both regression
+      suites against each with the server's llvmjit live; a CI job runs them.
 - [x] 2.B **TAP suite** (`t/001_crash_matrix.pl`, `t/002_robustness.pl`):
       the JIT+Pure crash matrix in both orders reading the log; cancel via
       `statement_timeout` and `pg_terminate_backend`; 8 concurrent backends;
