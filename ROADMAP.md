@@ -55,17 +55,16 @@ Both landed in the fork on `libpure-embeddable` (tip `ab12de13`):
 - [x] 1.5 Set-returning functions -> done in phase 2.D (SETOF scalar/array;
       RETURNS TABLE / SETOF composite remain in phase 2b). Triggers and
       procedures remain in phase 2b.
-- [ ] 1.6 Preloading: measured end to end (`t/004_preload.pl`). The
-      `_PG_init` warm-up runs in the postmaster (a preloaded start takes
-      seconds, warming both interpreters), but a forked backend still pays the
-      per-function LLVM codegen on its first call: the warmed JIT state is not
-      effectively inherited across fork, so preload does not lower first-call
-      latency today. A connection pooler, which keeps backends warm, is the
-      current answer. Making warm state survive fork is open (likely libpure).
-      Quantified in the 0.12 benchmark: the first call to a function in a
-      backend costs about 9 s of LLVM compile, every call after is fast; this
-      is the single largest factor in pg_pure's real-world cost. Still a
-      libpure/LLVM limitation, not addressable in the extension.
+- [x] 1.6 Preloading: measured end to end (`t/004_preload.pl`). Through
+      0.12.1 preload did nothing: `_PG_init` ran in the postmaster before the
+      postmaster was marked as such, so it skipped the warm-up, and every
+      backend paid about 4.6 s on its first call (the interpreter plus the
+      prelude code the call reaches). 0.12.2 creates and warms both
+      interpreters in the postmaster; a forked backend's first call then
+      takes 0.15 to 0.3 s on PG 18 (c7i.4xlarge), against 4.7 to 9.1 s
+      without preload, depending on `pg_pure.using`. Each further function's
+      first call costs tens of ms in either mode. The cost is per backend,
+      not per function, as 0.12.0 claimed.
 - [x] 1.7 TAP tests: crash safety (JIT plus Pure in both orders, checked in
       the server log -- `t/001_crash_matrix.pl`, 0-crash on a JIT-enabled
       PG 17/18/19); cancel and `pg_terminate_backend`; 8 concurrent backends;
@@ -92,8 +91,8 @@ TRAP lines; `make check-ascii` passes.
 Ordered by feasibility (easiest first). The pg.ddx.io team's 2026-10-29
 evaluation listed these as "what would change the answer"; arrays (1.3) and
 the gsl modules are done, and the `gsl::linalg::cholesky_solve` binding
-(fork PR #1) is MERGED and exercised by pg_pure 0.4.0's suite -- a compiled
-SPD solve ~40x faster than PL/pgSQL. Four asks remain. As of 0.5.0, three
+(fork PR #1) is MERGED and exercised by pg_pure 0.4.0's suite. Four asks
+remain. As of 0.5.0, three
 of them -- the Nix package (2.A), the TAP suite (2.B) and parameterized SPI
 (2.C) -- are done; set-returning functions (2.D) are the remaining one.
 
@@ -169,11 +168,14 @@ of them -- the Nix package (2.A), the TAP suite (2.B) and parameterized SPI
       harness is `bench/setup.sql` + `bench/run.sh` (warm steady-state and cold
       first-call, interleaved, median of 7, server executor time), results and
       method in `bench/README.md` with the box and date, a captured run on PG
-      17/18/19 in `bench/results-2026-11-24.txt`. Finding: pg_pure pays a large
-      one-time per-function LLVM compile per backend (~9 s), is 2-5x slower
-      warm on scalar recursion and much slower on exact-number loops, and is
-      ~4x faster than a hand-written PL/pgSQL Cholesky only through the
-      compiled gsl routine. The earlier "~40x" claim is retracted (CHANGELOG).
+      17/18/19 in `bench/results-2026-11-24.txt`. Finding: without preload a
+      backend's first pg_pure call costs seconds (once per backend, not per
+      function); warm, pg_pure is 2-5x slower on scalar recursion and much
+      slower on exact-number loops, and beats a hand-written PL/pgSQL
+      Cholesky only through the compiled gsl routine, by an amount that grows
+      with the matrix: about 4x at 3x3 and 42x at 18x18 (0.12.2 run,
+      `bench/results-2026-12-31.txt`). The 0.12.0 retraction of "~40x" was
+      itself wrong (CHANGELOG, 0.12.2).
 
 Gate: phase 1 gate, plus the module tests and the property suite.
 
@@ -185,7 +187,11 @@ Gate: phase 1 gate, plus the module tests and the property suite.
       interpreter: a body attempting `extern`, inline code, `eval`/`evalcmd`,
       a native or off-allowlist `using`, or a dangerous prelude function is
       refused as an SQL ERROR and the backend survives. `sql/pg_pure.sql`
-      covers each route; passes on PG 17/18/19.
+      covers each route; passes on PG 17/18/19. As of 0.12.2 safe mode also
+      refuses pointer forging, `__C::` functions and redefinition, and is
+      documented as hardening, not a security boundary: only a superuser may
+      install the extension and it does not grant the language to PUBLIC.
+      `t/009_sandbox.pl` covers the routes found in the 0.12.1 review.
 - [x] 3.4a DML triggers (0.11, DESIGN.md 2.5): BEFORE/AFTER, ROW/STATEMENT,
       on INSERT/UPDATE/DELETE, and TRUNCATE. The body sees `new`, `old` and
       `tg`; a BEFORE-row body returns a record (overriding only the columns it
@@ -196,20 +202,24 @@ Gate: phase 1 gate, plus the module tests and the property suite.
       in depth, not a fix for a present hole. The state-leak channel it was
       meant to close (a body defining a top-level rule that another function
       in the backend inherits) is closed at compile time as of 0.6.2 -- a
-      body must be a single expression. If a future need appears (a
+      body must be a single expression (tightened in 0.12.2 against `#!`,
+      `using`-line comments, argument names and parse-error recovery). If a
+      future need appears (a
       multi-tenant trusted workload, or a module with mutable global state),
       the minimal form keys an interpreter by effective `GetUserId()` for
       SECURITY DEFINER functions only, created lazily with a small cap,
       behind a GUC (SECURITY INVOKER functions and the GUC-off path keep
       today's single shared interpreter).
-- [ ] 3.3c A curated `--safe` prelude (DESIGN.md 9.5) instead of the denylist,
-      designed with the Pure maintainer; independent security review before
-      relying on the trusted language for untrusted multi-tenant use.
+- [ ] 3.3c A curated `--safe` prelude and module set (DESIGN.md 9.5),
+      designed with the Pure maintainer; the core library is an allowlist as
+      of 0.12.2, modules loaded after it still a denylist. Independent
+      security review before relying on the trusted language for untrusted
+      multi-tenant use or granting it to PUBLIC.
 - [ ] 3.4 Event triggers; transaction control in procedures (`sql::commit`,
       `sql::rollback`). DML triggers landed in 0.11 (3.4a above); event
       triggers and procedure transaction control remain.
 
-Gate: phase 2 gate plus the escape suite (have it in `sql/pg_pure.sql`), and
+Gate: phase 2 gate plus the escape suite (`sql/pg_pure.sql`, `t/009_sandbox.pl`), and
 an independent security review of the safe mode before relying on `pg_pure`
 for untrusted multi-tenant workloads.
 
@@ -229,7 +239,7 @@ for untrusted multi-tenant workloads.
 ## Decided
 
 - 2026-10-27: development and every build and test run on an EC2 Debian 13
-  box in the kiwi account, never on floki (Greg).
+  box, never on floki (Greg). The account changes as burner accounts expire.
 - 2026-10-27: the languages are `pg_pure` (trusted, the ship target) and
   `pg_pureu` (untrusted, superuser only), following the PL/Perl
   `plperl`/`plperlu` model with `pg_` names. We keep both; we ultimately

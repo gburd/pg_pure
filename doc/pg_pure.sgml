@@ -31,25 +31,23 @@
  </para>
 
  <informaltable>
-  <tgroup cols="4">
+  <tgroup cols="3">
    <thead>
     <row>
      <entry>Extension</entry><entry>Trust</entry>
-     <entry>Who can use it</entry><entry>Status</entry>
+     <entry>Who can write functions</entry>
     </row>
    </thead>
    <tbody>
     <row>
      <entry><literal>pg_pure</literal></entry>
      <entry>trusted</entry>
-     <entry>any user</entry>
-     <entry>works; runs in a libpure safe-mode interpreter</entry>
+     <entry>roles granted <literal>USAGE</literal> on the language</entry>
     </row>
     <row>
      <entry><literal>pg_pureu</literal></entry>
      <entry>untrusted</entry>
-     <entry>superuser only</entry>
-     <entry>works</entry>
+     <entry>superusers only</entry>
     </row>
    </tbody>
   </tgroup>
@@ -60,18 +58,18 @@
   without the other:
 <programlisting>
 CREATE EXTENSION pg_pureu;   -- untrusted, superuser only
-CREATE EXTENSION pg_pure;    -- trusted, usable by any user
+CREATE EXTENSION pg_pure;    -- trusted
+GRANT USAGE ON LANGUAGE pg_pure TO app_dev;
 </programlisting>
  </para>
 
  <caution>
   <para>
    This module is under active development.  The trusted language runs user
-   bodies in a libpure safe-mode interpreter whose protection is a denylist
-   (<xref linkend="pgpure-security"/>); until an independent security review
-   and a curated safe-mode prelude land (see <filename>ROADMAP.md</filename>),
-   do not rely on <literal>pg_pure</literal> for untrusted multi-tenant
-   workloads.  The SQL interface may change between versions.
+   bodies in a libpure safe-mode interpreter, which is hardening, not a
+   security boundary (<xref linkend="pgpure-security"/>).  Grant
+   <literal>pg_pure</literal> only to roles you would trust with the backend
+   process.  The SQL interface may change between versions.
   </para>
  </caution>
 
@@ -87,9 +85,9 @@ CREATE EXTENSION pg_pure;    -- trusted, usable by any user
    inline C, <literal>eval</literal> / <literal>evalcmd</literal>, a native or
    non-allowlisted <literal>using</literal>, or a dangerous prelude function
    (<literal>exit</literal>, <literal>malloc</literal>, raw pointers) is
-   refused as an SQL ERROR, and the backend is unharmed.  So an unprivileged
-   user can write <literal>pg_pure</literal> functions safely, the way
-   PL/Perl's <literal>plperl</literal> is safe.
+   refused as an SQL ERROR, and the backend is unharmed.  Unlike
+   <literal>plperl</literal>, the language is not granted to
+   <literal>PUBLIC</literal> (<xref linkend="pgpure-security"/>).
   </para>
 
   <para>
@@ -227,9 +225,10 @@ CREATE EXTENSION pg_pureu;   -- or pg_pure
   <formalpara>
    <title>Preloading (optional)</title>
    <para>
-    The interpreter is per backend, and the first call in a fresh backend pays
-    a one-time LLVM codegen cost (<xref linkend="pgpure-performance"/>).
-    Preloading builds and warms the interpreter in the postmaster at startup:
+    The interpreter is per backend, and without preloading the first call in
+    a fresh backend takes seconds (<xref linkend="pgpure-performance"/>).
+    Preloading builds and warms both interpreters in the postmaster at
+    startup, and every backend inherits them:
 <programlisting>
 # postgresql.conf
 shared_preload_libraries = 'pg_pure'
@@ -237,9 +236,9 @@ pg_pure.using = 'math'      # modules every interpreter loads; default: math
 </programlisting>
     This is the only configuration.  <literal>pg_pure.using</literal> lists
     the modules every interpreter loads at creation; exact numeric needs
-    <literal>math</literal>, which is why it is the default.  A connection
-    pooler, which keeps backends warm, is the way to amortize the first-call
-    cost either way, since the interpreter is per backend.
+    <literal>math</literal>, which is why it is the default.  Each module
+    added there makes the interpreter slower to create, which preloading
+    pays once at server start.
    </para>
   </formalpara>
  </sect2>
@@ -257,8 +256,9 @@ pg_pure.using = 'math'      # modules every interpreter loads; default: math
   </para>
 
   <para>
-   <literal>pg_pure</literal> is trusted and usable by any user.  It runs each
-   function in a libpure safe-mode interpreter.  The trusted and untrusted
+   <literal>pg_pure</literal> is trusted: its owner may grant it to roles that
+   are not superusers.  It runs each function in a libpure safe-mode
+   interpreter.  The trusted and untrusted
    languages get separate backend-local interpreters: the untrusted one is
    created normally, the trusted one is created with libpure's
    <literal>--safe</literal> mode, has its SPI and notice bridge and the
@@ -272,7 +272,9 @@ pg_pure.using = 'math'      # modules every interpreter loads; default: math
    to close that parenthesis and add a top-level definition is rejected at
    definition time, so one trusted function cannot leak interpreter state to
    the next in the same backend.  The two interpreters never collide, because
-   the function cache keys on the interpreter.
+   the function cache keys on the interpreter, and a <literal>pg_pure</literal>
+   function that calls a <literal>pg_pureu</literal> one resumes in its own
+   interpreter when the inner call returns.
   </para>
  </sect2>
 
@@ -820,17 +822,33 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
    <listitem>
     <para>
      a dangerous prelude function (<literal>exit</literal>,
-     <literal>malloc</literal>, <literal>free</literal>, raw pointer access),
-     which never binds to C in safe mode, so a call to it stays an unevaluated
-     normal form that result conversion rejects, rather than running.
+     <literal>malloc</literal>, <literal>free</literal>, raw pointer access,
+     <literal>add_fundef</literal> and the other functions that redefine
+     code), which never binds to C in safe mode, so a call to it stays an
+     unevaluated normal form that result conversion rejects, rather than
+     running;
+    </para>
+   </listitem>
+   <listitem>
+    <para>
+     a <literal>__C::</literal> function (the unchecked C routine behind a
+     prelude function) or an extern that takes a raw pointer, and making a
+     pointer from a number;
+    </para>
+   </listitem>
+   <listitem>
+    <para>
+     source that fails to compile: parsing stops at the first error, so
+     nothing after it is defined.
     </para>
    </listitem>
   </itemizedlist>
 
   <para>
    Each refusal is an SQL ERROR and the backend survives; every route has a
-   regression case in <filename>sql/pg_pure.sql</filename>, verified on
-   PostgreSQL 17, 18 and 19.  A separate guard, independent of libpure, keeps
+   regression case in <filename>sql/pg_pure.sql</filename> or
+   <filename>t/009_sandbox.pl</filename>, verified on PostgreSQL 17, 18 and
+   19.  A separate guard, independent of libpure, keeps
    a body from defining a top-level Pure rule: the body is compiled as a single
    parenthesized expression and is rejected at definition time if it closes a
    bracket it did not open or leaves one open.  That closes the state-leak
@@ -841,13 +859,14 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
 
   <caution>
    <para>
-    The safe mode is a denylist: the dangerous externs are refused at
-    declaration.  The stronger end state is a curated safe-mode prelude that
-    never declares them, plus an independent security review, before relying on
-    <literal>pg_pure</literal> for untrusted multi-tenant use.  Both are
-    deferred (<filename>ROADMAP.md</filename>).  Until then the denylist plus
-    arming is what stands between a <literal>pg_pure</literal> function and the
-    host.
+    Safe mode is hardening, not a security boundary.  It closes the routes
+    out of the language that are known, but libpure was not written to resist
+    hostile code and has not had a security review.  So only a superuser may
+    install the extension, and it does not grant <literal>pg_pure</literal> to
+    <literal>PUBLIC</literal>; the superuser grants <literal>USAGE</literal> to
+    the roles it would trust with the backend process.  A curated safe-mode prelude and an independent security review
+    come before relying on <literal>pg_pure</literal> for untrusted
+    multi-tenant use (<filename>ROADMAP.md</filename>).
    </para>
   </caution>
 
@@ -870,20 +889,21 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
   <title>Performance</title>
 
   <para>
-   Measured on an EC2 c7i.4xlarge, Debian 13, PostgreSQL 17, 18 and 19,
-   libpure on LLVM 21, 2026-11-24.  The harness and full results are under
-   <filename>bench/</filename>.  The cost is bimodal: a large one-time compile
-   per function per backend, then fast warm calls.
+   Measured on an EC2 c7i.4xlarge, Debian 13, libpure on LLVM 21, PostgreSQL
+   18, 2026-12-31 (and PostgreSQL 17, 18 and 19 on 2026-11-24).  The harness
+   and full results are under <filename>bench/</filename>.
   </para>
 
   <para>
-   The first call to a given pg_pure function in a backend compiles it with
-   LLVM, about 9 seconds on this box.  PL/pgSQL, PL/Python and PL/Perl each
-   start a function in under 15 ms.  Preloading
-   (<literal>shared_preload_libraries = 'pg_pure'</literal>) warms the
-   postmaster, but a forked backend does not inherit the warmed codegen, so
-   every new connection pays this once per distinct function.  A connection
-   pooler that keeps backends alive is the practical answer.
+   The first pg_pure call in a new backend creates the interpreter and
+   LLVM-compiles the prelude code that call reaches: about 4.7 seconds with
+   <literal>pg_pure.using = 'math'</literal> and 9.1 seconds with
+   <literal>'math gsl::linalg'</literal>.  With
+   <literal>shared_preload_libraries = 'pg_pure'</literal> the postmaster does
+   that once and every backend inherits it, so the first call takes 0.15 and
+   0.3 seconds respectively.  The cost is once per backend; the first call of
+   each further function costs tens of milliseconds.  PL/pgSQL, PL/Python and
+   PL/Perl each start a function in under 15 ms.
   </para>
 
   <para>
@@ -896,9 +916,10 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
      <row><entry>workload</entry><entry>pg_pure</entry><entry>PL/pgSQL</entry><entry>PL/Python</entry><entry>PL/Perl</entry></row>
     </thead>
     <tbody>
-     <row><entry>fib (iterative Fibonacci)</entry><entry>9.7</entry><entry>4.1</entry><entry>1.8</entry><entry>2.8</entry></row>
-     <row><entry>hsum (sum of i*i as numeric)</entry><entry>97.8</entry><entry>17.6</entry><entry>4.5</entry><entry>3.2</entry></row>
-     <row><entry>chol (3x3 SPD solve, float8[])</entry><entry>1.6</entry><entry>6.0</entry><entry>-</entry><entry>-</entry></row>
+     <row><entry>fib (iterative Fibonacci)</entry><entry>8.9</entry><entry>4.1</entry><entry>1.8</entry><entry>2.8</entry></row>
+     <row><entry>hsum (sum of i*i as numeric)</entry><entry>91.0</entry><entry>17.4</entry><entry>4.4</entry><entry>3.1</entry></row>
+     <row><entry>chol (3x3 SPD solve, float8[])</entry><entry>1.4</entry><entry>5.8</entry><entry>-</entry><entry>-</entry></row>
+     <row><entry>chol (18x18 SPD solve)</entry><entry>3.8</entry><entry>159.6</entry><entry>-</entry><entry>-</entry></row>
     </tbody>
    </tgroup>
   </informaltable>
@@ -909,8 +930,8 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
    <type>numeric</type>).  Where the body calls a compiled routine, as
    <literal>chol</literal> does through
    <function>gsl::linalg::cholesky_solve</function>, it beats a hand-written
-   PL/pgSQL solve by about 4x because GSL's compiled C does the work and Pure
-   is only the glue.  The draw of pg_pure is expressiveness and reaching
+   PL/pgSQL solve, by 4x for a 3x3 system and 42x for an 18x18 one, because
+   GSL's compiled C does the work and Pure is only the glue.  The draw of pg_pure is expressiveness and reaching
    compiled numerical libraries, not raw per-call throughput.
   </para>
  </sect2>
@@ -921,18 +942,17 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
   <itemizedlist>
    <listitem>
     <para>
-     The trusted language's protection is a denylist armed in a libpure
-     safe-mode interpreter; a curated safe-mode prelude and an independent
-     security review are deferred, so do not rely on
-     <literal>pg_pure</literal> for untrusted multi-tenant workloads yet
+     The trusted language's safe mode is hardening, not a security boundary;
+     it is not granted to <literal>PUBLIC</literal>, and a curated safe-mode
+     prelude and an independent security review are still to come
      (<xref linkend="pgpure-security"/>).
     </para>
    </listitem>
    <listitem>
     <para>
-     Preloading front-loads the one-time LLVM codegen into postmaster startup
-     but does not lower a forked backend's first-call latency; use a connection
-     pooler (<xref linkend="pgpure-performance"/>).
+     Without preloading, the first pg_pure call in each new backend takes
+     seconds; preload the library and prefer long-lived connections
+     (<xref linkend="pgpure-performance"/>).
     </para>
    </listitem>
    <listitem>

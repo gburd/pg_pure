@@ -18,17 +18,15 @@ csv, xml, ...).
 
 It ships two languages, as PL/Perl does with plperl and plperlu:
 
-- `pl_pure_untrusted` is untrusted and only superusers can use it. It ships
-  first and works now.
-- `pl_pure` is trusted. It is the language we ultimately ship. It needs a
-  sandbox that libpure does not have yet (section 9), so for now its handler
-  refuses to run: the extension and its grants exist, but a `pl_pure`
-  function raises "pl_pure (trusted) is not available in this version".
+- `pg_pureu` is untrusted and only superusers can use it.
+- `pg_pure` is trusted. It is the language we ultimately ship. It runs in a
+  libpure safe-mode interpreter (section 9). Safe mode is hardening, not a
+  security boundary, so the extension does not grant the language to PUBLIC:
+  the DBA grants USAGE to the roles that may write `pg_pure` functions.
 
 The project, the repository and the shared library are called `pg_pure`
-(`pg_pure.so`). The two SQL languages are `pl_pure` and
-`pl_pure_untrusted`. One `.so` backs both. They are separate extensions
-(`CREATE EXTENSION pl_pure`, `CREATE EXTENSION pl_pure_untrusted`): a DBA must
+(`pg_pure.so`). One `.so` backs both languages. They are separate extensions
+(`CREATE EXTENSION pg_pure`, `CREATE EXTENSION pg_pureu`): a DBA must
 be able to install one without the other, and two extensions cannot own the
 same handler function. Tom Lane hit this when plperl and plpython became
 extensions:
@@ -47,19 +45,20 @@ regression case. The trusted `pg_pure` runs in a libpure `--safe` interpreter
 (section 9): a function body that tries `extern`, `eval`, inline code, a
 native or off-allowlist `using`, or a dangerous prelude function (`exit`,
 `malloc`) is refused as an SQL ERROR and the backend survives; each is a
-regression case in `sql/pg_pure.sql`. Still missing: set-returning functions,
-triggers, parameterized SPI, per-SQL-user trusted interpreters (section 9.4),
-and the TAP suite. See ROADMAP.md.
+regression case in `sql/pg_pure.sql`. This section records the state when the
+trusted language first worked; the CHANGELOG has everything since (SETOF,
+triggers, parameterized SPI, streams, the TAP suite). Still missing:
+per-SQL-user trusted interpreters (section 9.4). See ROADMAP.md.
 
 ## 2. How users write Pure in PostgreSQL
 
 ### 2.1 Functions
 
 ```sql
-CREATE EXTENSION pl_pure_untrusted;
+CREATE EXTENSION pg_pureu;
 
 CREATE FUNCTION hyp(a float8, b float8) RETURNS float8
-LANGUAGE pl_pure_untrusted IMMUTABLE STRICT
+LANGUAGE pg_pureu IMMUTABLE STRICT
 AS $$ sqrt (a*a + b*b) $$;
 ```
 
@@ -68,7 +67,7 @@ its variables. Helpers go in an ordinary `with ... end` or `when ... end`
 block:
 
 ```sql
-CREATE FUNCTION fib(n int) RETURNS numeric LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION fib(n int) RETURNS numeric LANGUAGE pg_pureu AS $$
   loop n 0L 1L with
     loop 0 a _ = a;
     loop k a b = loop (k-1) b (a+b)
@@ -81,7 +80,7 @@ A body can open with `using` declarations, which load Pure modules into the
 backend's interpreter:
 
 ```sql
-CREATE FUNCTION sd(xs float8[]) RETURNS float8 LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION sd(xs float8[]) RETURNS float8 LANGUAGE pg_pureu AS $$
   using gsl;
   gsl::stats::sd (matrix xs)
 $$;
@@ -90,7 +89,7 @@ $$;
 Pure's distinctive feature is symbolic rewriting, and it is available in SQL:
 
 ```sql
-CREATE FUNCTION simplify(e text) RETURNS text LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION simplify(e text) RETURNS text LANGUAGE pg_pureu AS $$
   str (reduce (val e) with
          x*1 = x; 1*x = x; 0*x = 0; x*0 = 0; x+0 = x; 0+x = x
        end)
@@ -112,9 +111,9 @@ validator rejects such names.
 | int2, int4 | machine int | int or bigint; out-of-range is an ERROR |
 | int8 | bigint (`5L`) | int or bigint; out-of-range is an ERROR |
 | numeric | bigint if integral, else an exact rational (`x%y`); NaN and Infinity as doubles | int, bigint, rational, double |
-| float4, float8 | double | double, int, bigint, rational |
+| float4, float8 | double | double, int, bigint, rational (rounded to the nearest float, as SQL does) |
 | bool | 1 or 0 (Pure's `true` and `false`) | int; nonzero is true |
-| text, varchar, char, name | string, converted to UTF-8 | strings only |
+| text, varchar, char, name | string, converted to UTF-8 | strings only, converted from UTF-8; invalid text is an ERROR |
 | float8[] | a Pure double matrix (1-D -> 1-by-n row vector, 2-D -> n-by-m); no NULL elements, <=2 dims (implemented, 0.3) | a double matrix back to float8[] (1-row -> 1-D, else 2-D) |
 | bytea | a Pure int matrix (1-by-n) of byte values 0..255 (implemented, 0.7) | an int matrix back to bytea; an element outside 0..255 is an ERROR |
 | a domain | its base type's Pure value (implemented, 0.7); the domain's constraints are enforced on the argument and the result | its base type; the domain CHECK runs on the result |
@@ -144,7 +143,7 @@ The table follows three rules:
 ### 2.3 Set-returning functions
 
 ```sql
-CREATE FUNCTION primes(n int) RETURNS SETOF int LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION primes(n int) RETURNS SETOF int LANGUAGE pg_pureu AS $$
   take n (sieve (2..inf)) with
     sieve (p:qs) = p : sieve [q | q = qs; q mod p] &
   end
@@ -173,12 +172,12 @@ Everything pg_pure adds to Pure lives in the namespace `sql`:
 | `sql::error sqlstate message` | the exception an SQL error turns into; throwing it raises that SQL error |
 
 ```sql
-CREATE FUNCTION order_total(id int) RETURNS numeric LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION order_total(id int) RETURNS numeric LANGUAGE pg_pureu AS $$
   foldl (+) 0 [qty * price | (qty, price) =
      sql::query ("SELECT qty, price FROM line_item WHERE order_id = $1", id)]
 $$;
 
-CREATE FUNCTION add_user(email text) RETURNS bool LANGUAGE pl_pure_untrusted AS $$
+CREATE FUNCTION add_user(email text) RETURNS bool LANGUAGE pg_pureu AS $$
   catch dup (sql::exec ("INSERT INTO users(email) VALUES ($1)", email) > 0)
   with dup (sql::error "23505" _) = false; dup e = throw e end
 $$;
@@ -198,7 +197,7 @@ SQL error then reaches Pure as the exception `sql::error sqlstate message`,
 so Pure code can match on SQLSTATE (above, `23505` for a unique violation).
 When Pure code catches the error, the transaction carries on. When it does
 not, the original error is re-raised with its detail, hint and position
-intact. Any other uncaught Pure exception becomes `ERROR: pl_pure_untrusted: uncaught
+intact. Any other uncaught Pure exception becomes `ERROR: pg_pureu: uncaught
 exception: <value>` with SQLSTATE 38000.
 
 A parameterized query is planned once and its plan reused across calls. The
@@ -257,15 +256,25 @@ statement-level and AFTER triggers. Event triggers remain unsupported.
 ### 2.6 DO blocks and procedures
 
 ```sql
-DO LANGUAGE pl_pure_untrusted $$
+DO LANGUAGE pg_pureu $$
   sql::exec "UPDATE line_item SET total = qty * price WHERE total IS NULL"
 $$;
 ```
 
 A DO block is compiled as a temporary named function, called once and then
-cleared, so its compiled code can be freed. `CREATE PROCEDURE ... LANGUAGE
-pl_pure_untrusted` works with CALL. Transaction control inside procedures
-(`sql::commit`, `sql::rollback`) is a later phase.
+cleared, so its compiled code can be freed. Each DO block gets its own name,
+so a DO block run from inside another one does not replace the outer one.
+
+```sql
+CREATE PROCEDURE log_total() LANGUAGE pg_pureu AS $$
+  sql::notice (str (sql::query "SELECT sum(total) FROM line_item"))
+$$;
+CALL log_total();
+```
+
+A procedure is a function that returns `void`: the value of its body is
+discarded. Transaction control inside procedures (`sql::commit`,
+`sql::rollback`) is a later phase.
 
 ### 2.7 Configuration
 
@@ -288,14 +297,14 @@ library path, or through PURELIB in the server's environment.
 | Create an interpreter with the prelude | 1.53 s, +87 MB RSS (3 runs) |
 | Create an interpreter with `--noprelude` | 0.002 s, +4 MB |
 | First call of the first function (LLVM compiles the prelude code the call reaches) | 1.91 to 1.94 s more (3 runs) |
-| First pl_pure_untrusted call in a new backend, no preload | 5.24 to 5.33 s (5 runs) |
+| First pg_pureu call in a new backend, no preload | 5.24 to 5.33 s (5 runs) |
 | Same, preloaded, no warm-up | 1.17 to 1.18 s |
 | Same, preloaded and warmed in the postmaster | 0.16 to 0.17 s; 8 new backends in parallel take 0.24 s wall |
 | Postmaster start with preload and warm-up | 5.5 s, 251 MB RSS |
 | First call of each further new function | 72 to 165 ms |
 | Backend private memory, preloaded | 2.5 MB at connect, 104.5 MB after the first Pure call, 110.9 MB after 1M calls |
-| 1M calls of `x*y+1` in one SELECT (`jit = off`) | plain SQL 96 to 99 ms, PL/pgSQL 305 to 308 ms, pl_pure_untrusted 455 ms |
-| 1M calls of string concatenation | PL/pgSQL 406 ms, pl_pure_untrusted 578 ms |
+| 1M calls of `x*y+1` in one SELECT (`jit = off`) | plain SQL 96 to 99 ms, PL/pgSQL 305 to 308 ms, pg_pureu 455 ms |
+| 1M calls of string concatenation | PL/pgSQL 406 ms, pg_pureu 578 ms |
 | One `pure_appv` call, outside PostgreSQL | 210 to 216 ns with machine-int arguments, 427 ns with bigint arguments |
 
 What follows from the table:
@@ -323,17 +332,29 @@ What follows from the table:
   it. `_PG_init` returns at once under `IsBinaryUpgrade`, as pg_cron's does.
 - **Function cache.** Entries are keyed by function oid and validated by
   the pg_proc row's xmin and tid, as PL/Perl does. A function is compiled
-  as `__pg_pure_<oid> a b = (<body>);`. The parentheses keep a stray `;`
-  from defining globals, and the body is required to be a single expression:
-  it is rejected at compile time if it closes a bracket it did not open (the
-  only way to escape the wrapping parenthesis and reach the top level) or
-  leaves one open. In the prototype, the body `x; helper y = y+100` defined
-  `helper` for every other function in the backend; a crafted body could do
-  the same by closing the parenthesis, which the single-expression check now
-  refuses. A recompile `clear`s the old rules first, because Pure appends
-  new rules rather than replacing old ones.
+  as `__pg_pure_<oid>_<n> a b = (<body>);`, with `<n>` new on every compile.
+  The parentheses keep a stray `;` from defining globals, and the body is
+  required to be a single expression: it is rejected at compile time if it
+  closes a bracket it did not open (the only way to escape the wrapping
+  parenthesis and reach the top level) or leaves one open, and also if it
+  holds anything that could hide a bracket from that check: a `#!` pragma,
+  inline code, a control character, an unterminated string or comment, or a
+  comment right after an operator. A `using` line may hold only module
+  names, and every argument name must be a Pure variable name, not an
+  operator or a constant.
+  In the prototype, the body `x; helper y = y+100` defined `helper` for
+  every other function in the backend. A replaced function's old rules are
+  cleared once no call of it is still running, because Pure appends new
+  rules rather than replacing old ones.
+- **Call state.** Everything a call needs (the interpreter, the stack base,
+  the call's id, the error raised under it) lives in one per-call record
+  that a nested call saves and restores, so a `pg_pure` function that calls
+  a `pg_pureu` one (or itself, through SQL) resumes in its own interpreter.
 - **Calls.** Arguments are converted before the call. The call goes through
   `pure_appxv`, and the result is converted after Pure has returned.
+  Conversion never evaluates Pure code: `pure_eval` with no call running
+  frees every temporary, including arguments already built. Numerics are
+  built from GMP integers instead.
 - **Boundary rules.** These are correctness invariants, carried over from
   the prototype and libpure's embedding contract:
   1. No PostgreSQL ERROR may longjmp through Pure frames. Every callback
@@ -346,12 +367,17 @@ What follows from the table:
      Pure call has returned. The value must be released with
      `pure_freenew`, not `pure_free`.
   3. Conversions that can raise an error run outside any Pure call.
-  4. Cancel: the interrupt hook only reads `QueryCancelPending ||
-     ProcDiePending`. After a failed call, `CHECK_FOR_INTERRUPTS()` lets
-     PostgreSQL report its own cancel or terminate error.
-  5. Stack: `pure_set_stack_limit(&frame, max_stack_depth / 2)` runs before
-     each call, so runaway recursion becomes `stack_fault` and then an
-     ERROR.
+  4. Cancel: the interrupt hook only reads PostgreSQL's pending flags. After
+     a failed call, `CHECK_FOR_INTERRUPTS()` lets PostgreSQL report its own
+     cancel or terminate error. SQL that was cancelled ends the call even if
+     the body catches the exception.
+  5. Stack: Pure may use three quarters of `max_stack_depth`, counted from
+     the backend's own stack base, so runaway recursion becomes
+     `stack_fault` and then an ERROR. Pure raises both a cancel and a stack
+     overflow as exceptions that unwind to the nearest Pure handler, so both
+     are on only while Pure code runs directly. `let_pure_run()` turns them
+     off while PostgreSQL code runs below a body; otherwise the exception
+     would skip that code's `PG_TRY` blocks.
   6. Memory: Pure values live in Pure's malloc'd heap. The only Pure values
      kept across calls are the cached function closures.
 - **libpure must not export LLVM symbols.** See section 5.
@@ -464,8 +490,8 @@ which runs clang), `eval` and `evalcmd`, and `using` of any file on disk. So
 untrusted Pure is as powerful as a C extension, and a trusted language must
 fence all of it off.
 
-**libpure provides a safe mode** (fork `libpure-embeddable`, commit "Add a
-safe mode ..."), and pg_pure uses it for the trusted language. The API:
+**libpure provides a safe mode** (fork `libpure-embeddable`), and pg_pure uses
+it for the trusted language. The API:
 
     int pure_is_safe(void);
     int pure_safe_allow_using(const char *name);
@@ -482,14 +508,32 @@ right one on first use:
   each so armed user code may re-reference it. Then `pure_safe_arm()` turns
   enforcement on.
 
-After arming, a function body is refused if it uses `extern`, inline code,
-`eval`, `evalcmd`, or `using` of a native (`lib:`/`bc:`/`dsp:`) or
-off-allowlist module; the refusal is a Pure error that the handler turns into
-an SQL ERROR. The dangerous prelude functions (`exit`, `malloc`, `free`, raw
-pointer access) are refused when the prelude declares them, so they never
-bind: a body that calls `exit 1` yields an unevaluated normal form (rejected
-by result conversion) and does **not** terminate the backend. Each of these
-is a regression case in `sql/pg_pure.sql`, verified on PG 17/18/19.
+While the prelude loads, a `--safe` interpreter binds only the core-library
+externs on libpure's allowlist (those that take no address); `exit`,
+`malloc`, raw pointer access and the functions that redefine other code never
+bind, so a body that calls `exit 1` yields an unevaluated normal form
+(rejected by result conversion) and does **not** terminate the backend. After
+arming, a function body is refused if it uses `extern`, inline code, `eval`,
+`evalcmd`, `using` of a native (`lib:`/`bc:`/`dsp:`) or off-allowlist
+module, a `__C::` function, or an extern that takes a raw pointer; it cannot
+make a pointer from a number; and source that fails to compile defines
+nothing. The refusal is a Pure error that the handler turns into an SQL
+ERROR. Each of these is a case in `sql/pg_pure.sql` or `t/009_sandbox.pl`.
+
+**This is hardening, not a security boundary.** It closes the routes out of
+the language that are known, but libpure was not written to resist hostile
+code and has not had a security review. So, unlike `plperl`, the extension
+does not grant `pg_pure` to PUBLIC, and only a superuser may install it (its
+control file says `superuser = true`, `trusted = false`, so a database owner
+cannot give itself the language). The superuser then decides who may write
+functions in it:
+
+```sql
+GRANT USAGE ON LANGUAGE pg_pure TO app_dev;
+```
+
+A role with USAGE should be one the DBA would trust with the backend
+process.
 
 ### 9.4 Still to do: one interpreter per SQL user
 
@@ -511,13 +555,15 @@ waits behind the curated prelude (9.5) and an independent security review.
 
 ### 9.5 Still to do: a curated prelude
 
-The safe mode is a denylist (the dangerous externs are refused at
-declaration). The stronger end state is a curated `--safe` prelude that never
-declares them at all; libpure exposes the source option `safe` for writing
-one. That design goes to the Pure maintainer, and the trusted language wants
-an independent security review before it is relied on for untrusted
-multi-tenant use. Until then the denylist plus arming is what stands between
-a `pg_pure` function and the host.
+For the core library the safe mode is an allowlist of externs; for modules
+loaded after the prelude it is still a denylist. The stronger end state is a
+curated `--safe` prelude and module set that never declares an unsafe extern
+at all; libpure exposes the source option `safe` for writing one. That design
+goes to the Pure maintainer, and the trusted language wants an independent
+security review before it is relied on for untrusted multi-tenant use. Until
+then the allowlist, the denylist and arming are what stand between a
+`pg_pure` function and the host, which is why the language is not granted to
+PUBLIC.
 
 ## 10. Platforms
 
@@ -563,6 +609,7 @@ Not planned:
 3. **The libpure symbol fix** landed in the fork (`libpure-embeddable`,
    commit "Hide libpure's LLVM symbols ..."). Resolved; section 5.
 4. **The trusted language** is implemented against libpure's safe mode
-   (section 9). Resolved for single-interpreter use. Remaining: per-SQL-user
-   interpreters (9.4), a curated `--safe` prelude (9.5), and an independent
-   security review before relying on it for untrusted multi-tenant use.
+   (section 9), which is hardening and not a security boundary. Remaining:
+   per-SQL-user interpreters (9.4), a curated `--safe` prelude (9.5), and an
+   independent security review before relying on it for untrusted
+   multi-tenant use or granting it to PUBLIC.

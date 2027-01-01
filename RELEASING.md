@@ -39,9 +39,10 @@ output, do not trust an exit code (ROADMAP rule 1).
 
 1. Bump the version and land it on `main`:
    - `META.json`: the top-level `version` and both `provides.*.version`
-     (leave `meta-spec.version` = 1.0.0).  The control files keep
-     `default_version = '0.1'` (the SQL script version is stable across
-     releases; the shared object is versioned by the tag, not the SQL).
+     (leave `meta-spec.version` = 1.0.0).  The control files'
+     `default_version` is the SQL script version, which changes only when the
+     SQL objects do, through a `--<old>--<new>.sql` update script; the shared
+     object is versioned by the tag, not the SQL.
    - Add a `CHANGELOG.md` entry under a new `## [<version>] - <date>` heading.
      Anything previously published that this release shows to be wrong goes
      under a **"Retracted"** heading, stated plainly.  The project's

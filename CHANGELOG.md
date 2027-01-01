@@ -4,6 +4,125 @@ All notable changes to pg_pure are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions are
 [semantic](https://semver.org/).
 
+## [0.12.2] - 2027-01-01
+
+This release fixes what a review of 0.12.1, and a second review of the fixes
+themselves, found.  It needs libpure from the fork's `libpure-embeddable`
+branch at or after the commit "Report source nested too deeply as an error
+instead of crashing"; older libpure builds still run, but leave the trusted
+language open to the escapes and crashes below.
+
+### Security
+- **The trusted language could reach host memory and other functions'
+  code.**  A `pg_pure` body could make a pointer from an integer
+  (`pointer 4096`) and read or write memory through it, call the unchecked C
+  functions behind the prelude (`__C::...`), redefine globals with
+  `add_fundef`/`add_vardef`, or define a global after a syntax error, since
+  the parser recovered at the next `;`.  A body could also escape the
+  single-expression rule with a `#!` line, a line starting with a control
+  character, a comment glued to an operator, a comment over the `using` line,
+  or an argument name that was not an identifier.  The fixes are in libpure
+  (safe mode now allowlists the core library's externs, refuses `__C::`
+  names and raw-pointer externs, and stops at the first parse error) and in
+  pg_pure (the body checks refuse `#!`, inline code, control characters,
+  unterminated strings and comments, a comment right after an operator,
+  anything but module names on a `using` line, and argument names that are
+  not Pure variables, such as `or` and `true`).  `t/009_sandbox.pl` covers each route.
+- **Trusted code could run in the untrusted interpreter.**  After a
+  `pg_pure` function called a `pg_pureu` one, the rest of the outer call ran
+  in the untrusted interpreter, and a backend could crash there.  Each call
+  now saves and restores its own interpreter and state.
+- **`pg_pure` is no longer granted to PUBLIC, and only a superuser may
+  install it.**  libpure's safe mode is hardening, not a security boundary:
+  it closes the routes out of the language that are known, but the runtime
+  was not written to resist hostile code and has not had a security review.
+  The extension moves to SQL version 0.2: its control file now says
+  `superuser = true`, `trusted = false`, and the language's USAGE is revoked
+  from PUBLIC.  Grant it to the roles you would trust with the backend
+  process (`GRANT USAGE ON LANGUAGE pg_pure TO ...`).  `ALTER EXTENSION
+  pg_pure UPDATE` applies the revoke to an existing installation.
+
+### Fixed
+- Backend crashes: a `BEFORE DELETE` trigger returning `old`; a text argument
+  before a fractional numeric argument (building a numeric evaluated Pure
+  code, which freed the arguments already built; numerics are now built from
+  GMP integers); `sql::query` on a statement that returns no rows; a lazy
+  `SETOF` result whose tail throws; a value whose finalizer (`sentry`)
+  throws; a cancel or a stack overflow that Pure raised while PostgreSQL code
+  ran below the body; an int or double matrix of 2^32 or more elements
+  returned as `bytea` or `float8[]`; a body of thousands of terms or nesting
+  levels; SQL text freed by a nested call while the statement still ran.
+- `sql::null` and `sql::error` stopped working in one language once a session
+  had used the other: each interpreter numbers its symbols separately.
+- Text is converted between the database encoding and UTF-8, which Pure uses.
+  In a database that is not UTF-8, non-ASCII text came out wrong, and a
+  string that is not valid UTF-8 could be stored.
+- A cancel (`statement_timeout`, `pg_cancel_backend`) ends the statement even
+  if the body catches the exception, and `transaction_timeout` now stops a
+  running body.
+- A bad `pg_pure.using` no longer keeps a server that preloads pg_pure from
+  starting; it logs a warning, and the first call reports the error.
+- Triggers: a table with a column of a type pg_pure does not map (such as
+  `timestamptz`) raised an error even when the body did not touch it; such
+  columns now pass through as text.  A `BEFORE` trigger now writes only the
+  columns its body changed, and refuses to set a generated column.
+  `INSTEAD OF` triggers on views now count the row.
+- Stored values now honor type modifiers and domains: a `varchar(5)` or
+  `numeric(4,2)` result or trigger column is coerced or refused, and a
+  domain's CHECK applies, including in `SETOF` results.
+- A `float4` result out of range is an error, not `Infinity`.  A numeric with
+  more than 1000 digits after the point round-trips.  An integral numeric
+  with a display scale (`2.00`) is a bigint, as documented, not `2L%1L`.  A
+  double returned as numeric keeps all its digits instead of 15.  A rational
+  or a large bigint can be returned as a float.
+- After a fetch of `sql::stream` fails, reading on raises an error instead of
+  silently skipping the rows of that fetch.
+- An SQL error inside `sql::stream` can be caught by the body.  A nested
+  pg_pure call while a stream is open no longer breaks the outer stream
+  ("invalid handle").  Every `sql::` call runs in its own subtransaction.
+- A function that replaces itself, or whose plan is evicted, while it runs
+  keeps running its own code.  A DO block inside a DO block runs once
+  instead of recursing until the stack limit.
+- A body that ends in a `//` comment compiles.
+- `CREATE PROCEDURE ... LANGUAGE pg_pure` works with CALL (it was refused
+  with "cannot return type void").
+- **Preload now works.**  `_PG_init` ran before the postmaster had marked
+  itself as such, so it never created or warmed the interpreters, and every
+  backend paid the full first-call cost.  With
+  `shared_preload_libraries = 'pg_pure'` a backend's first call now takes
+  about 0.3 s instead of about 9.1 s with `pg_pure.using = 'math
+  gsl::linalg'`, and about 0.15 s instead of 4.7 s with `'math'` (PG 18,
+  c7i.4xlarge; `bench/results-2026-12-31.txt`).
+
+### Changed
+- Pure's stack limit is now three quarters of `max_stack_depth`, counted from
+  the base of the backend's stack, so nested calls share one budget.
+- `sql::notice` and `sql::warning` return `()` and stay unevaluated when
+  given anything but a string.
+- `ci/gate.sh` no longer runs the TAP suite twice.
+- pg_pure links `-lgmp` directly.
+
+### Retracted
+- 0.12.0 said the first call costs "about 9 seconds" once per distinct
+  function in every new backend, and that preload cannot lower it because
+  the warmed state does not survive fork.  Both were wrong.  The cost is
+  once per backend: a second function's first call takes tens of ms.  And
+  preload did not lower it only because of the `_PG_init` bug above; the
+  warmed interpreter does survive fork.  The 9 s figure is right for a
+  server that loads `gsl::linalg` into every interpreter, as the benchmark
+  did; with only `math` it is about 4.7 s.
+- 0.12.0 retracted the 0.4.0 claim that the compiled Cholesky solve runs
+  "about 40x faster" than PL/pgSQL, on the grounds that it came from one
+  warmed call.  That retraction was itself wrong about the cause.  The 40x
+  came from 300 solves of 5x5 to 18x18 systems; the 4x came from a 3x3
+  system.  The hand-written PL/pgSQL solve grows as n^3 while the GSL call
+  is mostly fixed overhead, so both figures hold at their own sizes.
+  `bench/` now also times an 18x18 solve: 3.8 us in pg_pure against 159.6
+  us in PL/pgSQL, about 42x.
+- The README said an unprivileged user can write `pg_pure` functions
+  safely, "the way PL/Perl's plperl is safe".  The review above shows it was
+  not, and safe mode is not a security boundary.
+
 ## [0.12.1] - 2026-12-01
 
 ### Added

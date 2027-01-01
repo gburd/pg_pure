@@ -1,4 +1,46 @@
-CREATE EXTENSION IF NOT EXISTS pg_pure;
+-- an installation from 0.1, which granted the language to PUBLIC, loses that
+-- grant on update
+CREATE EXTENSION pg_pure VERSION '0.1';
+SELECT has_language_privilege('public', 'pg_pure', 'USAGE') AS public_usage;
+ public_usage 
+--------------
+ t
+(1 row)
+
+ALTER EXTENSION pg_pure UPDATE;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_pure';
+ extversion 
+------------
+ 0.2
+(1 row)
+
+-- no role but a superuser may write pg_pure functions until granted
+CREATE ROLE regress_pure_user;
+GRANT CREATE ON SCHEMA public TO regress_pure_user;
+SET ROLE regress_pure_user;
+CREATE FUNCTION tnogrant() RETURNS int LANGUAGE pg_pure AS '1';
+ERROR:  permission denied for language pg_pure
+RESET ROLE;
+GRANT USAGE ON LANGUAGE pg_pure TO regress_pure_user;
+SET ROLE regress_pure_user;
+CREATE FUNCTION tgrant() RETURNS int LANGUAGE pg_pure AS '1';
+SELECT tgrant();
+ tgrant 
+--------
+      1
+(1 row)
+
+RESET ROLE;
+DROP FUNCTION tgrant();
+REVOKE USAGE ON LANGUAGE pg_pure FROM regress_pure_user;
+REVOKE CREATE ON SCHEMA public FROM regress_pure_user;
+DROP ROLE regress_pure_user;
+SELECT has_language_privilege('public', 'pg_pure', 'USAGE') AS public_usage;
+ public_usage 
+--------------
+ f
+(1 row)
+
 -- pg_pure is the TRUSTED language: a non-superuser may create functions, and
 -- the sandbox (libpure --safe, armed) stops a body escaping the language.
 -- a normal trusted function works
@@ -132,7 +174,7 @@ SELECT tmul(2, 2);   -- still alive after all of the above
 -- leaked.
 CREATE FUNCTION tescape(x int) RETURNS int LANGUAGE pg_pure AS
   '0); leaked = 999; (0';
-ERROR:  pg_pure function body must be a single expression
+ERROR:  pg_pure: function "tescape" must be a single expression
 DETAIL:  the body closes a bracket it did not open.
 CREATE FUNCTION treadleak(x int) RETURNS text LANGUAGE pg_pure AS 'str leaked';
 SELECT treadleak(1);   -- "leaked", unbound: the escape never ran
@@ -144,7 +186,7 @@ SELECT treadleak(1);   -- "leaked", unbound: the escape never ran
 -- an escape that closes a with-block and then defines a global is refused too
 CREATE FUNCTION tescape2(x int) RETURNS int LANGUAGE pg_pure AS
   '0) end; leaked2 = 1; __z a = a when a = (0';
-ERROR:  pg_pure function body must be a single expression
+ERROR:  pg_pure: function "tescape2" must be a single expression
 DETAIL:  the body closes a bracket it did not open.
 SELECT tmul(2, 2);   -- still alive
  tmul 

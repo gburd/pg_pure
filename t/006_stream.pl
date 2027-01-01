@@ -67,22 +67,23 @@ $node->safe_psql('postgres',
 is($node->safe_psql('postgres', 'SELECT sum(s10()) FROM generate_series(1,100)'),
 	'5500', '100 stream-using calls each read correctly (cursors do not leak)');
 
-# --- THE SAFETY PROPERTY: a stream forced after its call returned throws ---
-# A function hands back a raw stream handle (its call then ends, closing the
-# cursor and bumping the epoch). A later call that forces that stale handle
-# must raise a Pure sql::error, and the backend must survive.
+# --- THE SAFETY PROPERTY: a stream used after its call returned throws ---
+# A function hands back the lazy stream itself. Its call has ended, so the
+# cursor is closed; forcing the rest of the stream later, in another call,
+# must raise a Pure sql::error and never touch the dropped portal.
 $node->safe_psql('postgres',
-	q{CREATE FUNCTION sopen() RETURNS int LANGUAGE pg_pureu AS }
-	  . q{$P$ sql::stream_open_ "SELECT k FROM big" [] $P$});
-$node->safe_psql('postgres', 'SELECT sopen()');    # opens handle 0, call ends -> closed
+	q{CREATE FUNCTION srest() RETURNS text LANGUAGE pg_pureu AS }
+	  . q{$P$ str (sql::stream "SELECT k FROM big") $P$});
+like($node->safe_psql('postgres', 'SELECT srest()'), qr/^1:/,
+	'a stream prints as a lazy list');
 $node->safe_psql('postgres',
-	q{CREATE FUNCTION sforce(h int) RETURNS text LANGUAGE pg_pureu AS }
-	  . q{$P$ str (sql::stream_fetch_ h) $P$});
-my ($rc, $out, $err) = $node->psql('postgres', 'SELECT sforce(0)', on_error_stop => 0);
-like($err, qr/sql::error|stream|invalid/,
-	'forcing a stale stream handle raises an error, not a crash');
+	q{CREATE FUNCTION sstale() RETURNS text LANGUAGE pg_pureu AS }
+	  . q{$P$ str (list (sql::stream_go 0)) $P$});
+my ($rc, $out, $err) = $node->psql('postgres', 'SELECT sstale()', on_error_stop => 0);
+like($err, qr/outside the function call that opened it/,
+	'forcing a stream outside its call raises an error, not a crash');
 is($node->safe_psql('postgres', 'SELECT ssum()'), '125250',
-	'the backend survives the stale-handle force and still streams');
+	'the backend survives the stale force and still streams');
 
 $node->stop('fast');
 my $log = slurp_file($node->logfile);

@@ -135,6 +135,92 @@ my ($rc3, $out3, $err3) = $node->psql(
 like($err3, qr/single expression/,
 	'a trigger body cannot close the wrapper and define a global');
 
+# --- BEFORE DELETE: any row lets the delete go ahead, sql::null skips it ---
+$node->safe_psql('postgres', 'CREATE EXTENSION pg_pure');
+$node->safe_psql('postgres',
+	'CREATE TABLE d (id int); INSERT INTO d VALUES (1), (2), (3)');
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION del() RETURNS trigger LANGUAGE pg_pure AS }
+	  . q{$P$ if old!"id" == 2 then sql::null else old $P$});
+$node->safe_psql('postgres',
+	'CREATE TRIGGER t BEFORE DELETE ON d FOR EACH ROW EXECUTE FUNCTION del()');
+$node->safe_psql('postgres', 'DELETE FROM d');
+is($node->safe_psql('postgres', 'SELECT id FROM d'),
+	'2', 'BEFORE DELETE: old deletes the row, sql::null keeps it');
+
+# --- a row with types pg_pure does not map, and a generated column --------
+$node->safe_psql('postgres',
+	q{CREATE TABLE wide (id int, n int, at timestamptz DEFAULT '2026-01-02 03:04Z', }
+	  . q{u uuid DEFAULT '00000000-0000-0000-0000-000000000001', j jsonb DEFAULT '{"a":1}', }
+	  . q{twice int GENERATED ALWAYS AS (n * 2) STORED)});
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION bump() RETURNS trigger LANGUAGE pg_pure AS }
+	  . q{$P$ insert new ("n" => new!"id" + 1) $P$});
+$node->safe_psql('postgres',
+	'CREATE TRIGGER t BEFORE INSERT ON wide FOR EACH ROW EXECUTE FUNCTION bump()');
+$node->safe_psql('postgres', 'INSERT INTO wide (id) VALUES (1)');
+is( $node->safe_psql('postgres',
+		q{SELECT n, twice, at = '2026-01-02 03:04Z', u, j FROM wide}),
+	'2|4|t|00000000-0000-0000-0000-000000000001|{"a": 1}',
+	'columns the body leaves alone survive, whatever their type');
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION settime() RETURNS trigger LANGUAGE pg_pure AS }
+	  . q{$P$ insert new ("at" => "2027-05-06 07:08Z") $P$});
+$node->safe_psql('postgres',
+	'CREATE TRIGGER t2 BEFORE UPDATE ON wide FOR EACH ROW EXECUTE FUNCTION settime()');
+$node->safe_psql('postgres', 'UPDATE wide SET id = 5');
+is($node->safe_psql('postgres', q{SELECT at = '2027-05-06 07:08Z' FROM wide}),
+	't', 'a body can set a column of an unmapped type from its text form');
+
+# --- a stored value obeys the column's type modifier and domain -----------
+$node->safe_psql('postgres', 'CREATE DOMAIN pos AS int CHECK (value > 0)');
+$node->safe_psql('postgres',
+	'CREATE TABLE lim (k int, n numeric(10,2), v varchar(5), p pos)');
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION lim() RETURNS trigger LANGUAGE pg_pure AS $P$ case new!"k" of }
+	  . q{1 = insert new ("n" => 123567%100000); 2 = insert new ("v" => "too long"); }
+	  . q{_ = insert new ("p" => (-5)) end $P$});
+$node->safe_psql('postgres',
+	'CREATE TRIGGER t BEFORE INSERT ON lim FOR EACH ROW EXECUTE FUNCTION lim()');
+$node->safe_psql('postgres', 'INSERT INTO lim (k) VALUES (1)');
+is($node->safe_psql('postgres', 'SELECT n FROM lim'),
+	'1.24', 'a value is rounded to the column scale');
+for my $case ([ 2, qr/too long for type character varying/ ],
+	[ 3, qr/violates check constraint/ ])
+{
+	my ($rc, $out, $err) =
+	  $node->psql('postgres', "INSERT INTO lim (k) VALUES ($case->[0])");
+	like($err, $case->[1], "a value that breaks a column's limit is refused (k=$case->[0])");
+}
+
+# --- statement triggers, TRUNCATE, INSTEAD OF, trigger arguments ----------
+$node->safe_psql('postgres', 'CREATE TABLE seen (what text)');
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION note() RETURNS trigger LANGUAGE pg_pureu AS $P$ sql::exec }
+	  . q{("INSERT INTO seen VALUES ($1)", [join " " ([tg!"when", tg!"level", tg!"op"] + tg!"args" }
+	  . q{+ [str (new === sql::null && old === sql::null)])]) $P$});
+for my $when (qw(BEFORE AFTER))
+{
+	$node->safe_psql('postgres',
+		"CREATE TRIGGER s_$when $when INSERT OR UPDATE OR DELETE OR TRUNCATE ON d "
+		  . "FOR EACH STATEMENT EXECUTE FUNCTION note('x', 'y')");
+}
+$node->safe_psql('postgres',
+	'INSERT INTO d VALUES (7); UPDATE d SET id = 8; TRUNCATE d');
+is( $node->safe_psql('postgres', q{SELECT string_agg(what, ',') FROM seen}),
+	join(',', map { my $op = $_; map { "$_ STATEMENT $op x y 1" } qw(BEFORE AFTER) }
+		  qw(INSERT UPDATE TRUNCATE)),
+	'statement and TRUNCATE triggers run, with tg filled in and no row');
+$node->safe_psql('postgres', 'CREATE VIEW dv AS SELECT id FROM d');
+$node->safe_psql('postgres',
+	q{CREATE FUNCTION via() RETURNS trigger LANGUAGE pg_pureu AS }
+	  . q{$P$ sql::exec ("INSERT INTO d VALUES ($1)", [new!"id"]) $$ new $P$});
+$node->safe_psql('postgres',
+	'CREATE TRIGGER t INSTEAD OF INSERT ON dv FOR EACH ROW EXECUTE FUNCTION via()');
+is( $node->safe_psql('postgres',
+		'WITH i AS (INSERT INTO dv VALUES (9) RETURNING id) SELECT count(*) FROM i'),
+	'1', 'an INSTEAD OF trigger counts the row');
+
 # The backend still works after all the error cases.
 is($node->safe_psql('postgres', 'SELECT 1'), '1',
 	'the backend survives every trigger error path');

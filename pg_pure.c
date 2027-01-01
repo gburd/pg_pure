@@ -6,7 +6,7 @@
  * The module backs two SQL languages that differ only in trust, each with its
  * own backend-local interpreter:
  *
- *	 pg_pure			 trusted; any user may create functions. Its interpreter is
+ *	 pg_pure			 trusted; for roles granted USAGE. Its interpreter is
  *					 created with libpure's --safe mode and armed after the SPI
  *					 bridge and the allowlisted modules are set up, so a function
  *					 body cannot escape the language (no extern, inline C, eval,
@@ -35,18 +35,22 @@
  */
 #include "postgres.h"
 
+#include <ctype.h>
+#include <math.h>
+
 #include "access/htup_details.h"
 #include "access/xact.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
-#include "commands/event_trigger.h"
 #include "commands/trigger.h"
 #include "executor/spi.h"
 #include "executor/execExpr.h"
+#include "common/shortest_dec.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
-#include "nodes/miscnodes.h"
+#include "parser/parse_coerce.h"
 #include "storage/ipc.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -79,11 +83,6 @@ PG_FUNCTION_INFO_V1(pg_pureu_validator);
 
 void		_PG_init(void);
 
-static Datum call_function(const char *lang, bool trusted, FunctionCallInfo fcinfo);
-static Datum call_trigger(const char *lang, bool trusted, FunctionCallInfo fcinfo);
-static Datum inline_block(const char *lang, bool trusted, FunctionCallInfo fcinfo);
-static void validate_function(const char *lang, bool trusted, Oid fn_oid, FunctionCallInfo fcinfo);
-
 /* GUC: modules every interpreter loads. */
 static char *pg_pure_using = NULL;
 
@@ -92,73 +91,83 @@ static char *pg_pure_using = NULL;
  * for pg_pureu, and a sandboxed (--safe, armed) one for the trusted pg_pure.
  * They must not be shared: once armed, the safe interpreter refuses the
  * externs the untrusted setup needs. Each is created on first use of its
- * language. Symbols (sql::null, sql::error) have the same numeric tag in
- * either interpreter because libpure's symbol table is process-global.
+ * language, or inherited from the postmaster when pg_pure is preloaded.
+ * Each has its own symbol table, so the numbers of pg_pure's symbols are kept
+ * with it.
  */
-static pure_interp *interp_untrusted = NULL;
-static pure_interp *interp_trusted = NULL;
+typedef struct Interp
+{
+	pure_interp *ip;
+	int32_t		sym_null;		/* sql::null */
+	int32_t		sym_error;		/* sql::error */
+} Interp;
+
+static Interp interps[2];		/* untrusted, trusted */
+
+typedef struct CachedFunc
+{
+	MemoryContext cxt;			/* holds this struct and domain_extra */
+	Oid			fn_oid;
+	TransactionId fn_xmin;
+	ItemPointerData fn_tid;
+	char		name[64];		/* the Pure function's name, never reused */
+	pure_expr  *fun;			/* the compiled closure, pure_new'd */
+	pure_interp *ip;			/* the interpreter it was compiled in */
+	int			use_count;		/* calls of it now on the stack */
+	bool		stale;			/* replaced; free it when use_count drops to 0 */
+	int			nargs;
+	Oid			argtypes[FUNC_MAX_ARGS];
+	Oid			rettype;
+	bool		retset;			/* RETURNS SETOF: the body yields a list */
+	void	   *domain_extra;	/* cached domain constraints, if rettype is one */
+	struct CachedFunc *next;
+} CachedFunc;
+
+static CachedFunc *func_cache = NULL;
+static uint64 last_function_id = 0;
 
 /*
- * A cursor-backed stream is valid only within the pg_pure function call that
- * created it. Each call_function bumps spi_epoch on the way out (and closes
- * the call's cursors), so a stream forced after its call returned finds a
- * stale epoch and throws rather than touching a dropped portal. spi_active is
- * true only between the call's SPI_connect and SPI_finish.
+ * State of the pg_pure call now running. SQL run by a body can call pg_pure
+ * again, in either language, so enter_call() saves all of this and
+ * leave_call() puts it back, on an ERROR exit too. Without that, a trusted
+ * body would resume in the untrusted interpreter its query switched to.
  */
-static uint64 spi_epoch = 0;
-static bool spi_active = false;
+typedef struct CallState
+{
+	bool		active;			/* a call is on the stack */
+	bool		running;		/* see let_pure_run() */
+	bool		cancelled;		/* SQL the body ran was cancelled */
+	pure_interp *ip;			/* the interpreter to switch back to */
+	Interp	   *interp;			/* the one this call runs in */
+	uint64		id;				/* names the SPI session, or 0 if none is open */
+	CachedFunc *func;			/* the function being run, if any */
+	pure_expr  *result;			/* what it returned, freed when the call ends */
+	ErrorData  *pg_error;		/* last SQL error handed to Pure */
+} CallState;
 
+static CallState current = {0};
+static uint64 last_call_id = 0;
+
+/*
+ * A cursor-backed stream is valid only within the call that opened it, so each
+ * records that call's id. The Portal is always looked up by name, never held.
+ */
 #define PG_PURE_MAX_STREAMS		64
 #define PG_PURE_STREAM_BATCH	64
 
 typedef struct StreamState
 {
-	bool		in_use;
-	uint64		epoch;			/* the call epoch this cursor belongs to */
-	char		portal[64];		/* cursor name; the Portal is found by name */
-	bool		done;			/* the cursor reached end */
+	uint64		call_id;		/* the call that opened it, or 0 if free */
+	char		portal[64];
+	bool		done;			/* the cursor reached its end */
+	bool		broken;			/* a fetch failed, so rows were skipped */
 } StreamState;
 
 static StreamState streams[PG_PURE_MAX_STREAMS];
 
-/*
- * The trigger currently firing in this backend, or NULL. Set by call_trigger
- * for the duration of the body's evaluation; the pg_pure_trig_* externs read
- * it to build new, old and tg inside the body's Pure evaluation frame (where
- * compound-value construction is legal). Triggers do not nest within one Pure
- * call, so a single slot suffices.
- */
-static TriggerData *current_trigdata = NULL;
-
-static int32_t sym_sql_null = 0;
-static int32_t sym_sql_error = 0;
-
-typedef struct CachedFunc
-{
-	Oid			fn_oid;
-	TransactionId fn_xmin;
-	ItemPointerData fn_tid;
-	pure_expr  *fun;			/* the compiled closure, pure_new'd */
-	pure_interp *ip;			/* the interpreter it was compiled in */
-	int			nargs;
-	Oid			argtypes[FUNC_MAX_ARGS];
-	Oid			rettype;
-	bool		retset;			/* RETURNS SETOF: the body yields a list */
-	bool		istrigger;		/* compiled as a trigger (new old tg params) */
-	void	   *domain_extra;	/* cached domain constraints, if rettype is one */
-	MemoryContext domain_cxt;	/* context domain_extra lives in */
-	struct CachedFunc *next;
-} CachedFunc;
-
-static CachedFunc *func_cache = NULL;
-
-/* A SQL error caught inside an SPI call, waiting to be re-raised. */
-static ErrorData *pending_pg_error = NULL;
-
 static pure_expr *datum_to_pure(Datum d, bool isnull, Oid type);
 static bool pure_to_datum(pure_expr *x, Oid type, Datum *d, bool *isnull, bool *overflow);
-static void throw_sql_error(const char *sqlstate, const char *msg);
-static pure_interp *ensure_interp(bool trusted);
+static void free_function(CachedFunc *cf);
 
 /* --- cooperative cancel ------------------------------------------------ */
 
@@ -166,132 +175,303 @@ static int
 interrupt_hook(void)
 {
 	/* Read-only check of PostgreSQL's flags; no ereport from inside Pure. */
-	return (QueryCancelPending || ProcDiePending) ? 2 : 0;
+	return current.running &&
+		(current.cancelled || QueryCancelPending || ProcDiePending ||
+		 TransactionTimeoutPending) ? 2 : 0;
 }
 
 static void
 pg_pure_exit(int code, Datum arg)
 {
-	if (interp_untrusted)
-	{
-		pure_delete_interp(interp_untrusted);
-		interp_untrusted = NULL;
-	}
-	if (interp_trusted)
-	{
-		pure_delete_interp(interp_trusted);
-		interp_trusted = NULL;
-	}
+	/* A FATAL error inside SQL called from Pure leaves Pure code running. */
+	if (current.active)
+		return;
+	for (int i = 0; i < 2; i++)
+		if (interps[i].ip)
+		{
+			current.interp = &interps[i];	/* for finalizers that call sql:: */
+			pure_delete_interp(interps[i].ip);
+			interps[i].ip = NULL;
+		}
+}
+
+/* --- call state -------------------------------------------------------- */
+
+/*
+ * Pure raises a cancel and a stack overflow as exceptions, which unwind to the
+ * nearest Pure handler. That is safe only while no PostgreSQL frame with
+ * cleanup to do, such as a PG_TRY block, lies in between. So both are on only
+ * while Pure code runs directly, and off while PostgreSQL code, which checks
+ * for itself, runs below it. The stack limit counts from PostgreSQL's own stack
+ * base and leaves a quarter of max_stack_depth to SQL at the deepest point.
+ */
+static void
+let_pure_run(bool on)
+{
+	pg_stack_base_t base = set_stack_base();
+
+	restore_stack_base(base);
+	current.running = on;
+	pure_set_stack_limit(base, on ? (size_t) max_stack_depth * 1024 / 4 * 3 : INT_MAX);
+}
+
+/* Apply a Pure function. On failure returns NULL and sets *exc. */
+static pure_expr *
+call_pure(pure_expr *fun, int nargs, pure_expr **args, pure_expr **exc)
+{
+	pure_expr  *res;
+
+	let_pure_run(true);
+	res = pure_appxv(fun, nargs, args, exc);
+	let_pure_run(false);
+	return res;
+}
+
+/* Evaluate Pure source. lasterr() is empty afterwards unless it failed. */
+static pure_expr *
+eval_pure(const char *source)
+{
+	pure_expr  *res;
+
+	clear_lasterr();
+	let_pure_run(true);
+	res = pure_eval(source);
+	let_pure_run(false);
+	return res;
 }
 
 static void
+enter_call(CallState *save)
+{
+	*save = current;
+	save->ip = pure_current_interp();
+	memset(&current, 0, sizeof current);
+	current.active = true;
+}
+
+/*
+ * Undo enter_call(). Runs on success and on ERROR, so it must not ereport. On
+ * ERROR the transaction abort has dropped or will drop this call's portals,
+ * so only the stream slots need freeing.
+ */
+static void
+leave_call(const CallState *save)
+{
+	for (int i = 0; i < PG_PURE_MAX_STREAMS; i++)
+		if (current.id != 0 && streams[i].call_id == current.id)
+			streams[i].call_id = 0;
+	/* Freeing a value can run a Pure finalizer, which must not run SQL now. */
+	current.id = 0;
+	if (current.result)
+	{
+		let_pure_run(true);
+		pure_free(current.result);
+		let_pure_run(false);
+	}
+	if (current.func && --current.func->use_count == 0 && current.func->stale)
+		free_function(current.func);
+	if (current.pg_error)
+		FreeErrorData(current.pg_error);
+
+	current = *save;
+	if (save->ip)
+		pure_switch_interp(save->ip);
+	let_pure_run(current.running);
+}
+
+static void
+connect_spi(void)
+{
+	int			rc = SPI_connect();
+
+	if (rc != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed: %s", SPI_result_code_string(rc));
+	current.id = ++last_call_id;
+}
+
+/* Close this call's cursors, then SPI. A stream forced later finds no call. */
+static void
+disconnect_spi(void)
+{
+	for (int i = 0; i < PG_PURE_MAX_STREAMS; i++)
+	{
+		if (streams[i].call_id == current.id)
+		{
+			Portal		p = SPI_cursor_find(streams[i].portal);
+
+			if (PortalIsValid(p))
+				SPI_cursor_close(p);
+			streams[i].call_id = 0;
+		}
+	}
+	current.id = 0;
+	SPI_finish();
+}
+
+/* --- text -------------------------------------------------------------- */
+
+/* Pure strings are UTF-8, whatever the database encoding. Both may ereport. */
+static char *
+to_utf8(const char *s)
+{
+	return pg_server_to_any(s, strlen(s), PG_UTF8);
+}
+
+static char *
+from_utf8(const char *s)
+{
+	return pg_any_to_server(s, strlen(s), PG_UTF8);
+}
+
+/* A value as Pure prints it, cut short, for an error message. */
+static char *
+show(pure_expr *x)
+{
+	pure_expr  *exc = NULL;
+	pure_expr  *text = call_pure(pure_symbol(pure_sym("str")), 1, &x, &exc);
+	const char *utf8;
+	char	   *s = pstrdup("?");
+
+	if (text && pure_is_string(text, &utf8))
+	{
+		int			len;
+
+		s = from_utf8(utf8);
+		len = strlen(s);
+		if (len > 1000)
+			s = psprintf("%.*s...", pg_mbcliplen(s, len, 1000), s);
+		else
+			s = pstrdup(s);
+	}
+	if (text)
+		pure_freenew(text);
+	if (exc)
+		pure_freenew(exc);
+	return s;
+}
+
+/* --- errors ------------------------------------------------------------ */
+
+/*
+ * An SQL error message as Pure code sees it. Converting its encoding could
+ * fail, and this runs where nothing may, so outside a UTF-8 database any other
+ * than ASCII characters become question marks.
+ */
+static char
+message_char(char c)
+{
+	return IS_HIGHBIT_SET(c) && GetDatabaseEncoding() != PG_UTF8 ? '?' : c;
+}
+
+static bool
+same_message(const char *pure, const char *pg)
+{
+	while (*pg && *pure == message_char(*pg))
+		pure++, pg++;
+	return *pure == '\0' && *pg == '\0';
+}
+
+
+/*
+ * Is exc the Pure exception run_sql() threw for the saved SQL error? A body
+ * may catch that one and later throw an sql::error of its own, which must not
+ * be reported as the first.
+ */
+static bool
+is_saved_sql_error(pure_expr *exc)
+{
+	pure_expr  *f1,
+			   *f2,
+			   *state,
+			   *msg;
+	const char *s,
+			   *m;
+	int32_t		sym;
+
+	/* sql::error state msg is the nested application ((sql::error st) msg). */
+	return exc && current.pg_error &&
+		pure_is_app(exc, &f1, &msg) && pure_is_app(f1, &f2, &state) &&
+		pure_is_symbol(f2, &sym) && sym == current.interp->sym_error &&
+		pure_is_string(state, &s) && pure_is_string(msg, &m) &&
+		strcmp(s, unpack_sql_state(current.pg_error->sqlerrcode)) == 0 &&
+		same_message(m, current.pg_error->message ? current.pg_error->message : "");
+}
+
+/*
+ * Turn a failed Pure evaluation into a PostgreSQL ERROR. Does not return. Any
+ * open SPI connection is left to the transaction abort.
+ */
+static void
 report_pure_failure(const char *lang, const char *what, pure_expr *exc)
 {
-	char	   *msg = NULL;
+	char	   *msg;
 
-	/* An uncaught sql::error from SPI: re-raise the original SQL error. */
-	if (pending_pg_error)
+	/*
+	 * An uncaught SQL error keeps its SQLSTATE, detail and context. A cancelled
+	 * body ends with that error even if it caught it.
+	 */
+	if (current.cancelled || is_saved_sql_error(exc))
 	{
-		ErrorData  *edata = pending_pg_error;
-		bool		is_sql_error = false;
-
-		pending_pg_error = NULL;
-
-		/*
-		 * sql::error st msg is the nested application ((sql::error st) msg),
-		 * so peel two levels and check the head symbol.
-		 */
 		if (exc)
-		{
-			pure_expr  *f1,
-					   *a1,
-					   *f2,
-					   *a2;
-			int32_t		sym;
-
-			if (pure_is_app(exc, &f1, &a1) && pure_is_app(f1, &f2, &a2) &&
-				pure_is_symbol(f2, &sym) && sym == sym_sql_error)
-				is_sql_error = true;
-		}
-		if (is_sql_error)
-		{
 			pure_freenew(exc);	/* x-variants return it unreferenced */
-			ReThrowError(edata);
-		}
-		FreeErrorData(edata);	/* Pure caught it and failed otherwise */
+		ReThrowError(current.pg_error);
 	}
 	/* Cancel/terminate: let PostgreSQL raise its own error. */
 	CHECK_FOR_INTERRUPTS();
 	if (exc)
 	{
-		char	   *s = str(exc);
-
-		msg = pstrdup(s ? s : "?");
-		free(s);
-		pure_freenew(exc);
+		pure_new(exc);
+		msg = show(exc);
+		pure_free(exc);
 	}
 	else
-	{
-		const char *e = lasterr();
-
-		msg = pstrdup(e && *e ? e : "failed match");
-	}
+		msg = pstrdup("failed match");
 	ereport(ERROR,
 			(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 			 errmsg("%s: %s: %s", lang, what, msg)));
 }
 
-/* --- SPI exported to Pure ---------------------------------------------- */
-
 /*
- * Run sql in an internal subtransaction, as PL/Python does, so that if it
- * fails and Pure code catches the error and carries on, the resources the
- * failed query held (locks, pins, catalog cache references, memory) are
- * released with the subtransaction.
- */
-/*
- * Convert one Pure value used as a query parameter into a Datum, inferring
- * the SQL type from the Pure value's runtime shape. Supported: sql::null
- * (a SQL NULL), machine int (INT8), double (FLOAT8), string (TEXT), and
- * bigint (NUMERIC). Anything else is a type mismatch. The value is sent to
- * SPI as a Datum, never spliced into the SQL text, so it cannot be an
- * injection vector.
+ * Throw sql::error state msg to the running Pure code. This unwinds Pure's
+ * frames, not PostgreSQL's, so no PG_TRY block may be open. Does not return.
  */
 static void
-pure_param_to_datum(pure_expr *x, Oid *type, Datum *value, char *nul)
+throw_sql_error(const char *sqlstate, const char *msg)
+{
+	pure_expr  *e = pure_symbol(current.interp->sym_error);
+	char	   *m = strdup(msg);
+
+	for (char *c = m; c && *c; c++)
+		*c = message_char(*c);
+	e = pure_app(e, pure_string_dup(sqlstate));
+	e = pure_app(e, pure_string(m ? m : strdup("")));
+	pure_throw(e);
+	pg_unreachable();
+}
+
+/* Run a function's compiled body. Raises an ERROR if it fails. */
+static pure_expr *
+run_body(const char *lang, const char *what, pure_expr *fun, int nargs, pure_expr **args)
+{
+	pure_expr  *exc = NULL;
+	pure_expr  *res = call_pure(fun, nargs, args, &exc);
+
+	if (res && current.cancelled)
+	{
+		pure_freenew(res);
+		res = NULL;
+	}
+	if (!res)
+		report_pure_failure(lang, what, exc);
+	return res;
+}
+
+static bool
+is_sql_null(pure_expr *x)
 {
 	int32_t		sym;
-	bool		overflow;
-	bool		isnull;
-	const char *s;
-	double		f;
 
-	if (pure_is_symbol(x, &sym) && sym == sym_sql_null)
-	{
-		*type = TEXTOID;
-		*value = (Datum) 0;
-		*nul = 'n';
-		return;
-	}
-	*nul = ' ';
-	if (pure_is_string(x, &s))
-		*type = TEXTOID;
-	else if (pure_is_double(x, &f))
-		*type = FLOAT8OID;
-	else if (pure_is_int(x, NULL))
-		*type = INT8OID;
-	else if (pure_is_mpz(x, NULL))
-		*type = NUMERICOID;
-	else
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("unsupported pg_pure query parameter"),
-				 errdetail("A parameter must be an int, a double, a string, a bigint, or sql::null.")));
-	if (!pure_to_datum(x, *type, value, &isnull, &overflow))
-		ereport(ERROR,
-				(errcode(overflow ? ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
-						 : ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("pg_pure query parameter does not fit its inferred type")));
+	return pure_is_symbol(x, &sym) && sym == current.interp->sym_null;
 }
 
 /* --- SPI plan cache ---------------------------------------------------- */
@@ -311,8 +491,9 @@ pure_param_to_datum(pure_expr *x, Oid *type, Datum *value, char *nul)
 
 typedef struct PlanCacheEntry
 {
-	char		key[NAMEDATALEN * 4];	/* argcount:oids:sql, truncated to fit */
+	char		key[NAMEDATALEN * 4];	/* argcount:oids:sql */
 	SPIPlanPtr	plan;
+	int			users;			/* executions in progress; do not evict */
 	uint64		last_used;
 } PlanCacheEntry;
 
@@ -324,7 +505,7 @@ static uint64 plan_cache_clock = 0;
  * Oids, then the SQL text. Including the Oids keeps differently-typed uses of
  * the same text in separate entries, which is a correctness requirement, not
  * an optimization. Returns false if the key would not fit the fixed buffer
- * (a very long query); the caller then skips the cache and plans inline.
+ * (a very long query); the caller then skips the cache.
  */
 static bool
 plan_cache_key(char *buf, size_t buflen, const char *sql, int nargs,
@@ -347,22 +528,45 @@ plan_cache_key(char *buf, size_t buflen, const char *sql, int nargs,
 }
 
 /*
- * Return a saved SPI plan for (sql, argtypes), preparing and caching it on a
- * miss. Returns NULL only if the key does not fit (caller plans inline) or if
- * SPI_prepare fails (caller falls through to the normal error path). A plan
- * is inserted only after both SPI_prepare and SPI_keepplan succeed, so an
- * error never leaves a half-built entry. Must run with SPI connected.
+ * Make room in a full cache by dropping the least recently used plan that is
+ * not running. A query can call a function that fills the cache, so the plan
+ * of an outer query may well be the oldest one. Returns false if all are
+ * running.
  */
-static SPIPlanPtr
-spi_cached_plan(const char *sql, int nargs, Oid *argtypes)
+static bool
+evict_plan(void)
+{
+	HASH_SEQ_STATUS seq;
+	PlanCacheEntry *e;
+	PlanCacheEntry *victim = NULL;
+	SPIPlanPtr	plan;
+
+	hash_seq_init(&seq, plan_cache);
+	while ((e = hash_seq_search(&seq)) != NULL)
+		if (e->users == 0 && (!victim || e->last_used < victim->last_used))
+			victim = e;
+	if (!victim)
+		return false;
+	plan = victim->plan;
+	hash_search(plan_cache, victim->key, HASH_REMOVE, NULL);
+	SPI_freeplan(plan);
+	return true;
+}
+
+/*
+ * Return the cache entry for (sql, argtypes), planning the query on a miss,
+ * or NULL if it cannot be cached. The caller must count itself in
+ * entry->users while the plan runs. Must run with SPI connected.
+ */
+static PlanCacheEntry *
+cached_plan(const char *sql, int nargs, Oid *argtypes)
 {
 	char		key[NAMEDATALEN * 4];
 	PlanCacheEntry *entry;
-	bool		found;
 	SPIPlanPtr	plan;
 
 	if (!plan_cache_key(key, sizeof key, sql, nargs, argtypes))
-		return NULL;			/* too long to key; plan inline */
+		return NULL;
 
 	if (plan_cache == NULL)
 	{
@@ -376,580 +580,366 @@ spi_cached_plan(const char *sql, int nargs, Oid *argtypes)
 								 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	}
 
-	entry = hash_search(plan_cache, key, HASH_FIND, &found);
-	if (found)
+	entry = hash_search(plan_cache, key, HASH_FIND, NULL);
+	if (entry == NULL)
 	{
-		entry->last_used = ++plan_cache_clock;
-		return entry->plan;
+		if (hash_get_num_entries(plan_cache) >= PG_PURE_PLAN_CACHE_MAX &&
+			!evict_plan())
+			return NULL;
+		plan = SPI_prepare(sql, nargs, argtypes);
+		if (plan == NULL || SPI_keepplan(plan) != 0)
+			return NULL;
+		entry = hash_search(plan_cache, key, HASH_ENTER, NULL);
+		entry->plan = plan;
+		entry->users = 0;
 	}
-
-	/* Miss: plan it. A failure here leaves the cache untouched. */
-	plan = SPI_prepare(sql, nargs, argtypes);
-	if (plan == NULL)
-		return NULL;
-	if (SPI_keepplan(plan) != 0)
-		return NULL;			/* could not save; plan not cached */
-
-	/* Evict the least-recently-used entry if the cache is full. */
-	if (hash_get_num_entries(plan_cache) >= PG_PURE_PLAN_CACHE_MAX)
-	{
-		HASH_SEQ_STATUS seq;
-		PlanCacheEntry *e;
-		PlanCacheEntry *victim = NULL;
-
-		hash_seq_init(&seq, plan_cache);
-		while ((e = hash_seq_search(&seq)) != NULL)
-			if (victim == NULL || e->last_used < victim->last_used)
-				victim = e;
-		if (victim)
-		{
-			SPIPlanPtr	vp = victim->plan;
-			char		vkey[NAMEDATALEN * 4];
-
-			memcpy(vkey, victim->key, sizeof vkey);
-			hash_search(plan_cache, vkey, HASH_REMOVE, NULL);
-			SPI_freeplan(vp);
-		}
-	}
-
-	entry = hash_search(plan_cache, key, HASH_ENTER, &found);
-	entry->plan = plan;
 	entry->last_used = ++plan_cache_clock;
-	return plan;
+	return entry;
 }
 
-/*
- * Convert the current SPI_tuptable's first n rows to a Pure list: a one-column
- * row is the bare value, a multi-column row a tuple. Shared by sql::query
- * (whole result) and sql::stream (one fetched batch).
- */
-static pure_expr *
-spi_tuptable_to_list(uint64 n)
+/* --- SQL called from Pure ---------------------------------------------- */
+
+/* The parameters of one query, as SPI wants them. */
+typedef struct QueryParams
 {
-	pure_expr **rows = palloc(sizeof(pure_expr *) * (n ? n : 1));
-	TupleDesc	td = SPI_tuptable ? SPI_tuptable->tupdesc : NULL;
-	pure_expr  *result;
-
-	for (uint64 i = 0; i < n; i++)
-	{
-		int			nc = td->natts;
-		pure_expr **cols = palloc(sizeof(pure_expr *) * nc);
-
-		for (int c = 0; c < nc; c++)
-		{
-			bool		isnull;
-			Datum		dv = SPI_getbinval(SPI_tuptable->vals[i], td, c + 1, &isnull);
-
-			cols[c] = datum_to_pure(dv, isnull, TupleDescAttr(td, c)->atttypid);
-		}
-		rows[i] = nc == 1 ? cols[0] : pure_tuplev(nc, cols);
-		pfree(cols);
-	}
-	result = pure_listv(n, rows);
-	pfree(rows);
-	return result;
-}
+	int			n;
+	Oid		   *types;
+	Datum	   *values;
+	char	   *nulls;
+} QueryParams;
 
 /*
- * Build the raw hashpair row vector for a heap tuple: one "colname"=>value
- * per non-dropped attribute. A NULL column becomes sql::null. datum_to_pure
- * copies by-reference values into Pure's heap, so the result does not alias
- * the tuple. The caller (the trigger wrapper, in a Pure frame) turns this into
- * a canonical record with the Pure record function.
+ * Convert Pure values used as query parameters, inferring each SQL type from
+ * the value's shape: sql::null (NULL), machine int (INT8), double (FLOAT8),
+ * string (TEXT) or bigint (NUMERIC). A parameter reaches the server as a
+ * Datum, never spliced into the SQL text, so it cannot inject SQL.
  */
-static pure_expr *
-tuple_to_pure_record(HeapTuple tuple, TupleDesc tupdesc)
+static void
+convert_params(QueryParams *p, pure_expr **elems, int n)
 {
-	int			natts = tupdesc->natts;
-	Datum	   *values = palloc(sizeof(Datum) * natts);
-	bool	   *nulls = palloc(sizeof(bool) * natts);
-	pure_expr **pairs = palloc(sizeof(pure_expr *) * (natts ? natts : 1));
-	int			np = 0;
-	pure_expr  *vec;
-
-	heap_deform_tuple(tuple, tupdesc, values, nulls);
-	for (int i = 0; i < natts; i++)
+	p->n = n;
+	p->types = palloc(sizeof(Oid) * (n ? n : 1));
+	p->values = palloc0(sizeof(Datum) * (n ? n : 1));
+	p->nulls = palloc(n ? n : 1);
+	for (int i = 0; i < n; i++)
 	{
-		Form_pg_attribute att = TupleDescAttr(tupdesc, i);
-		pure_expr  *kv[2];
-
-		if (att->attisdropped)
-			continue;
-		kv[0] = pure_cstring_dup(NameStr(att->attname));
-		kv[1] = datum_to_pure(values[i], nulls[i], att->atttypid);
-		pairs[np++] = pure_tuplev(2, kv);
-	}
-	pfree(values);
-	pfree(nulls);
-	/*
-	 * Return a frame-free list of (key, value) tuples. The compiled trigger
-	 * wrapper turns it into a canonical record (via __pg_pure_mkrec) inside
-	 * its own Pure evaluation frame; building a record here with pure_app
-	 * would assert, because this C code runs before any Pure call is active.
-	 */
-	vec = pure_listv((size_t) np, pairs);
-	pfree(pairs);
-	if (vec == NULL)
-		throw_sql_error("XX000", "pg_pure: could not build a row record");
-	return vec;
-}
-
-/*
- * Build the heap tuple a BEFORE-row trigger returns, from the record the body
- * returned. Starts from the original tuple (otup) and overrides only the
- * columns the record names, as PL/Python does: a column the record omits
- * keeps its original value, so returning a record with one changed key does
- * not null the rest. An unknown column, a system or generated column, or a
- * value that does not fit the column's type is a clean error, never a silent
- * wrong row. Returns a tuple allocated in the current (upper) memory context,
- * so call this after SPI_finish.
- */
-static HeapTuple
-pure_record_to_tuple(pure_expr *rec, TupleDesc tupdesc, HeapTuple otup)
-{
-	int			natts = tupdesc->natts;
-	Datum	   *modvalues = palloc0(sizeof(Datum) * natts);
-	bool	   *modnulls = palloc0(sizeof(bool) * natts);
-	bool	   *modrepls = palloc0(sizeof(bool) * natts);
-	pure_expr **elems;
-	size_t		np;
-	bool		any = false;
-
-	/* rec is already a list of "key"=>value pairs (the wrapper's __pg_pure_tro
-	 * packed the returned record into one, so no Pure call is needed here).
-	 * This runs after the Pure call returned, so errors go through ereport,
-	 * not pure_throw (there is no evaluation frame to catch a Pure exception). */
-	if (!pure_is_listv(rec, &np, &elems))
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("a BEFORE row trigger must return a record or sql::null")));
-
-	for (size_t i = 0; i < np; i++)
-	{
-		pure_expr  *f1,
-				   *arrowsym,
-				   *key,
-				   *val;
-		const char *colname;
-		int			attn;
-		Form_pg_attribute att;
+		pure_expr  *x = elems[i];
+		double		f;
+		const char *s;
 		bool		isnull,
 					overflow;
 
-		/* each pair is (=>) key value */
-		if (!pure_is_app(elems[i], &f1, &val) ||
-			!pure_is_app(f1, &arrowsym, &key) ||
-			!pure_is_string(key, &colname))
+		p->nulls[i] = ' ';
+		if (is_sql_null(x))
 		{
-			if (elems)
-				free(elems);
+			p->types[i] = TEXTOID;
+			p->nulls[i] = 'n';
+			continue;
+		}
+		if (pure_is_string(x, &s))
+			p->types[i] = TEXTOID;
+		else if (pure_is_double(x, &f))
+			p->types[i] = FLOAT8OID;
+		else if (pure_is_int(x, NULL))
+			p->types[i] = INT8OID;
+		else if (pure_is_mpz(x, NULL))
+			p->types[i] = NUMERICOID;
+		else
 			ereport(ERROR,
 					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a trigger record has a non-string key")));
-		}
-
-		attn = SPI_fnumber(tupdesc, colname);
-		if (attn == SPI_ERROR_NOATTRIBUTE)
-		{
-			if (elems)
-				free(elems);
-			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_COLUMN),
-					 errmsg("pg_pure: the trigger record has no column \"%s\" in the row",
-							colname)));
-		}
-		if (attn <= 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("pg_pure: cannot set system column \"%s\" from a trigger",
-							colname)));
-		att = TupleDescAttr(tupdesc, attn - 1);
-		if (att->attgenerated != '\0')
-			ereport(ERROR,
-					(errcode(ERRCODE_GENERATED_ALWAYS),
-					 errmsg("pg_pure: cannot set generated column \"%s\" from a trigger",
-							colname)));
-		if (!pure_to_datum(val, att->atttypid, &modvalues[attn - 1],
-						   &isnull, &overflow))
-		{
+					 errmsg("unsupported pg_pure query parameter"),
+					 errdetail("A parameter must be an int, a double, a string, a bigint, or sql::null.")));
+		if (!pure_to_datum(x, p->types[i], &p->values[i], &isnull, &overflow))
 			ereport(ERROR,
 					(errcode(overflow ? ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
 							 : ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("pg_pure: trigger column \"%s\" value does not fit type %s",
-							colname, format_type_be(att->atttypid))));
-		}
-		modnulls[attn - 1] = isnull;
-		modrepls[attn - 1] = true;
-		any = true;
+					 errmsg("pg_pure query parameter does not fit its inferred type")));
 	}
-	if (elems)
-		free(elems);
-
-	/* No column overridden: the row is unchanged; keep the original tuple. */
-	if (!any)
-		return otup;
-	return heap_modify_tuple(otup, tupdesc, modvalues, modnulls, modrepls);
 }
 
+/*
+ * Convert SPI_tuptable to a Pure list and free it: a one-column row is the
+ * bare value, a multi-column row a tuple. A statement that returns no rows at
+ * all (an INSERT without RETURNING) has no tuptable and yields []. Works in
+ * cxt, since SPI leaves its own, longer-lived context current.
+ */
 static pure_expr *
-spi_run(const char *sql, bool want_rows, pure_expr *params)
+take_rows(MemoryContext cxt)
+{
+	SPITupleTable *tt = SPI_tuptable;
+	MemoryContext oldcxt;
+	MemoryContext rowcxt;
+	pure_expr **rows;
+	pure_expr **cols;
+	pure_expr  *result;
+	int			nc;
+
+	if (tt == NULL)
+		return pure_listv(0, NULL);
+	nc = tt->tupdesc->natts;
+	rows = MemoryContextAllocHuge(cxt, sizeof(pure_expr *) * (tt->numvals + 1));
+	cols = MemoryContextAlloc(cxt, sizeof(pure_expr *) * (nc ? nc : 1));
+	rowcxt = AllocSetContextCreate(cxt, "pg_pure row", ALLOCSET_SMALL_SIZES);
+	oldcxt = MemoryContextSwitchTo(rowcxt);
+	for (uint64 i = 0; i < tt->numvals; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		for (int c = 0; c < nc; c++)
+		{
+			bool		isnull;
+			Datum		d = SPI_getbinval(tt->vals[i], tt->tupdesc, c + 1, &isnull);
+
+			cols[c] = datum_to_pure(d, isnull, TupleDescAttr(tt->tupdesc, c)->atttypid);
+		}
+		rows[i] = nc == 1 ? cols[0] : pure_tuplev(nc, cols);
+		MemoryContextReset(rowcxt);
+	}
+	MemoryContextSwitchTo(oldcxt);
+	result = pure_listv(tt->numvals, rows);
+	SPI_freetuptable(tt);
+	return result;
+}
+
+/* What run_sql() is to do. */
+typedef enum SqlOp
+{
+	SQL_QUERY,					/* run it, return the rows */
+	SQL_EXEC,					/* run it, return the row count */
+	SQL_OPEN,					/* open a cursor, return its stream slot */
+	SQL_FETCH,					/* fetch the next batch from stream slot */
+	SQL_NOTICE,					/* send sql as a NOTICE */
+	SQL_WARNING					/* send sql as a WARNING */
+} SqlOp;
+
+/* The part of run_sql() that may ereport. Sets *used to a plan it runs. */
+static pure_expr *
+do_sql(SqlOp op, const char *sql, pure_expr **elems, int nelems, int slot,
+	   PlanCacheEntry *volatile *used)
+{
+	QueryParams p;
+	SPIPlanPtr	plan = NULL;
+	MemoryContext cxt = CurrentMemoryContext;
+	Portal		portal;
+	pure_expr  *result;
+	int			rc;
+
+	if (op == SQL_NOTICE || op == SQL_WARNING)
+	{
+		ereport(op == SQL_NOTICE ? NOTICE : WARNING, errmsg_internal("%s", sql));
+		return pure_tuplel(0);
+	}
+	if (op == SQL_FETCH)
+	{
+		portal = SPI_cursor_find(streams[slot].portal);
+		if (!PortalIsValid(portal))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_CURSOR_STATE),
+					 errmsg("pg_pure stream: the cursor is no longer open")));
+		if (streams[slot].broken)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_CURSOR_STATE),
+					 errmsg("pg_pure stream: an earlier fetch failed")));
+		streams[slot].broken = true;
+		SPI_cursor_fetch(portal, true, PG_PURE_STREAM_BATCH);
+		streams[slot].done = SPI_processed < PG_PURE_STREAM_BATCH;
+		result = take_rows(cxt);
+		streams[slot].broken = false;
+		return result;
+	}
+
+	/* Without parameters the text may hold several statements; do not cache. */
+	convert_params(&p, elems, nelems);
+	if (p.n > 0 || op == SQL_OPEN)
+	{
+		PlanCacheEntry *entry = cached_plan(sql, p.n, p.types);
+
+		if (entry)
+		{
+			entry->users++;
+			*used = entry;
+			plan = entry->plan;
+		}
+	}
+	if (op == SQL_OPEN)
+	{
+		if (plan == NULL)
+			plan = SPI_prepare(sql, p.n, p.types);
+		if (plan == NULL)
+			elog(ERROR, "SPI_prepare failed: %s", SPI_result_code_string(SPI_result));
+		portal = SPI_cursor_open(NULL, plan, p.values, p.nulls, false);
+		if (portal == NULL)
+			elog(ERROR, "SPI_cursor_open failed: %s", SPI_result_code_string(SPI_result));
+		/* Planning may have run a function that opened streams of its own. */
+		for (slot = 0; slot < PG_PURE_MAX_STREAMS; slot++)
+			if (streams[slot].call_id == 0)
+				break;
+		if (slot == PG_PURE_MAX_STREAMS)
+			ereport(ERROR,
+					(errcode(ERRCODE_CONFIGURATION_LIMIT_EXCEEDED),
+					 errmsg("too many open pg_pure streams")));
+		strlcpy(streams[slot].portal, portal->name, sizeof streams[slot].portal);
+		streams[slot].call_id = current.id;
+		streams[slot].done = false;
+		streams[slot].broken = false;
+		return pure_int(slot);
+	}
+	if (plan)
+		rc = SPI_execute_plan(plan, p.values, p.nulls, false, 0);
+	else if (p.n > 0)
+		rc = SPI_execute_with_args(sql, p.n, p.types, p.values, p.nulls, false, 0);
+	else
+		rc = SPI_execute(sql, false, 0);
+	if (rc < 0)
+		elog(ERROR, "SPI_execute failed: %s", SPI_result_code_string(rc));
+	if (op == SQL_QUERY)
+		return take_rows(cxt);
+	if (SPI_tuptable)
+		SPI_freetuptable(SPI_tuptable);
+	return pure_int64((int64_t) SPI_processed);
+}
+
+/*
+ * Every call from Pure into PostgreSQL that can fail goes through here. It
+ * runs in an internal subtransaction, as in PL/Python, so that if Pure code
+ * catches the error and carries on, the locks, pins and memory the failed
+ * command held are gone. A cursor opened here survives: releasing the
+ * subtransaction hands its portals to the parent.
+ *
+ * An error becomes the Pure exception sql::error "SQLSTATE" "message", thrown
+ * only after all PostgreSQL cleanup is done. If nothing catches it,
+ * report_pure_failure() re-raises the original. text and params are Pure
+ * values rather than C strings because the caller's frame keeps those alive
+ * while the SQL runs other Pure code.
+ */
+static pure_expr *
+run_sql(SqlOp op, pure_expr *text, pure_expr *params, int slot)
 {
 	pure_expr  *volatile result = NULL;
+	PlanCacheEntry *volatile used = NULL;
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ResourceOwner oldowner = CurrentResourceOwner;
-	char	   *volatile sqlstate_copy = NULL;
-	char	   *volatile errmsg_copy = NULL;
+	MemoryContext volatile tmpcxt = NULL;
+	int			level = GetCurrentTransactionNestLevel();
+	const char *sql = "";
+	pure_expr **elems = NULL;
+	size_t		n = 0;
 
-	BeginInternalSubTransaction(NULL);
-	MemoryContextSwitchTo(oldcxt);
+	if (current.id == 0)
+		throw_sql_error("55000", "pg_pure: no SQL can run outside a function call");
+	if (current.cancelled)
+		throw_sql_error("57014", "pg_pure: the statement was cancelled");
+	if (text && !pure_is_string(text, &sql))
+		throw_sql_error("42804", "pg_pure: an SQL statement or message must be a string");
+	if (params && !pure_is_listv(params, &n, &elems))
+		throw_sql_error("42804", "pg_pure query parameters must be a list");
+
+	let_pure_run(false);
 	PG_TRY();
 	{
-		int			rc;
-		size_t		np = 0;
-		pure_expr **pe = NULL;
-
-		if (params && !pure_is_listv(params, &np, &pe))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("pg_pure query parameters must be a list")));
-		if (np == 0)
-			rc = SPI_execute(sql, false, 0);
-		else
-		{
-			Oid		   *argtypes = palloc(sizeof(Oid) * np);
-			Datum	   *values = palloc(sizeof(Datum) * np);
-			char	   *nulls = palloc(np);
-			SPIPlanPtr	plan;
-
-			for (size_t i = 0; i < np; i++)
-				pure_param_to_datum(pe[i], &argtypes[i], &values[i], &nulls[i]);
-			/* Reuse a saved plan when the text and parameter types repeat. */
-			plan = spi_cached_plan(sql, (int) np, argtypes);
-			if (plan)
-				rc = SPI_execute_plan(plan, values, nulls, false, 0);
-			else
-				rc = SPI_execute_with_args(sql, (int) np, argtypes, values,
-										   nulls, false, 0);
-		}
-		if (pe)
-			free(pe);
-
-		if (rc < 0)
-			elog(ERROR, "SPI_execute failed: %s", SPI_result_code_string(rc));
-		if (!want_rows)
-			result = pure_int64((int64_t) SPI_processed);
-		else
-			result = spi_tuptable_to_list(SPI_processed);
+		tmpcxt = AllocSetContextCreate(oldcxt, "pg_pure SQL", ALLOCSET_SMALL_SIZES);
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(tmpcxt);
+		result = do_sql(op, from_utf8(sql), elems, (int) n, slot, &used);
 		ReleaseCurrentSubTransaction();
-		MemoryContextSwitchTo(oldcxt);
-		CurrentResourceOwner = oldowner;
 	}
 	PG_CATCH();
 	{
 		ErrorData  *edata;
 
-		/*
-		 * Copy the error in a context that outlives the subtransaction we are
-		 * about to roll back, then flush. CopyErrorData requires we are not in
-		 * ErrorContext, so switch to TopMemoryContext first.
-		 */
+		/* CopyErrorData must not run in ErrorContext. */
 		MemoryContextSwitchTo(TopMemoryContext);
 		edata = CopyErrorData();
 		FlushErrorState();
-		RollbackAndReleaseCurrentSubTransaction();
-		MemoryContextSwitchTo(oldcxt);
-		CurrentResourceOwner = oldowner;
-		if (pending_pg_error)
-			FreeErrorData(pending_pg_error);
-		pending_pg_error = edata;
-		sqlstate_copy = pstrdup(unpack_sql_state(edata->sqlerrcode));
-		errmsg_copy = pstrdup(edata->message ? edata->message : "");
+		if (GetCurrentTransactionNestLevel() > level)
+			RollbackAndReleaseCurrentSubTransaction();
+		if (current.pg_error)
+			FreeErrorData(current.pg_error);
+		current.pg_error = edata;
+		current.cancelled = edata->sqlerrcode == ERRCODE_QUERY_CANCELED;
 		if (result)
 			pure_freenew(result);
 		result = NULL;
 	}
 	PG_END_TRY();
-	if (!result)
-	{
-		/*
-		 * Throw sql::error "SQLSTATE" "message". This unwinds the Pure frames,
-		 * not PostgreSQL's. If Pure catches it the transaction continues; if
-		 * not, report_pure_failure re-raises pending_pg_error unchanged.
-		 */
-		pure_expr  *e = pure_symbol(sym_sql_error);
+	MemoryContextSwitchTo(oldcxt);
+	CurrentResourceOwner = oldowner;
+	if (tmpcxt)
+		MemoryContextDelete(tmpcxt);
+	if (used)
+		used->users--;
+	free(elems);
+	let_pure_run(true);
 
-		e = pure_app(e, pure_cstring_dup(sqlstate_copy ? sqlstate_copy : "XX000"));
-		e = pure_app(e, pure_cstring_dup(errmsg_copy ? errmsg_copy : ""));
-		pure_throw(e);
-	}
+	if (!result)
+		throw_sql_error(unpack_sql_state(current.pg_error->sqlerrcode),
+						current.pg_error->message ? current.pg_error->message : "");
 	return result;
 }
 
-PGDLLEXPORT pure_expr *pg_pure_spi_query(const char *sql);
-PGDLLEXPORT pure_expr *pg_pure_spi_exec(const char *sql);
-PGDLLEXPORT pure_expr *pg_pure_spi_query_p(const char *sql, pure_expr *params);
-PGDLLEXPORT pure_expr *pg_pure_spi_exec_p(const char *sql, pure_expr *params);
-PGDLLEXPORT void pg_pure_notice(const char *msg);
-PGDLLEXPORT void pg_pure_warning(const char *msg);
-PGDLLEXPORT pure_expr *pg_pure_spi_stream_open(const char *sql, pure_expr *params);
-PGDLLEXPORT pure_expr *pg_pure_spi_stream_fetch(int32_t handle);
-PGDLLEXPORT pure_expr *pg_pure_trig_new(int32_t ignore);
-PGDLLEXPORT pure_expr *pg_pure_trig_old(int32_t ignore);
-PGDLLEXPORT pure_expr *pg_pure_trig_tg(int32_t ignore);
-static pure_expr *trigger_info_record(TriggerData *td);
+PGDLLEXPORT pure_expr *pg_pure_spi_query(pure_expr *sql, pure_expr *params);
+PGDLLEXPORT pure_expr *pg_pure_spi_exec(pure_expr *sql, pure_expr *params);
+PGDLLEXPORT pure_expr *pg_pure_spi_stream_open(pure_expr *sql, pure_expr *params);
+PGDLLEXPORT pure_expr *pg_pure_spi_stream_fetch(int32_t slot);
+PGDLLEXPORT pure_expr *pg_pure_notice(pure_expr *msg);
+PGDLLEXPORT pure_expr *pg_pure_warning(pure_expr *msg);
 
 pure_expr *
-pg_pure_spi_query(const char *sql)
+pg_pure_spi_query(pure_expr *sql, pure_expr *params)
 {
-	return spi_run(sql, true, NULL);
+	return run_sql(SQL_QUERY, sql, params, 0);
 }
 
 pure_expr *
-pg_pure_spi_exec(const char *sql)
+pg_pure_spi_exec(pure_expr *sql, pure_expr *params)
 {
-	return spi_run(sql, false, NULL);
+	return run_sql(SQL_EXEC, sql, params, 0);
 }
 
 pure_expr *
-pg_pure_spi_query_p(const char *sql, pure_expr *params)
+pg_pure_notice(pure_expr *msg)
 {
-	return spi_run(sql, true, params);
+	return run_sql(SQL_NOTICE, msg, NULL, 0);
 }
 
 pure_expr *
-pg_pure_spi_exec_p(const char *sql, pure_expr *params)
+pg_pure_warning(pure_expr *msg)
 {
-	return spi_run(sql, false, params);
-}
-
-void
-pg_pure_notice(const char *msg)
-{
-	ereport(NOTICE, (errmsg_internal("%s", msg ? msg : "")));
-}
-
-void
-pg_pure_warning(const char *msg)
-{
-	ereport(WARNING, (errmsg_internal("%s", msg ? msg : "")));
+	return run_sql(SQL_WARNING, msg, NULL, 0);
 }
 
 /*
- * Mark the start of a function call's SPI session. Streams opened during the
- * call are valid only until spi_call_end bumps the epoch.
- */
-static void
-spi_call_begin(void)
-{
-	spi_active = true;
-}
-
-/*
- * End a function call's SPI session: close any cursors it opened and bump the
- * epoch so an outstanding stream handle forced later fails its epoch check and
- * throws rather than touching a dropped portal. Call immediately before
- * SPI_finish, while SPI is still connected (SPI_cursor_close needs it).
- */
-static void
-spi_call_end(void)
-{
-	for (int i = 0; i < PG_PURE_MAX_STREAMS; i++)
-	{
-		if (streams[i].in_use)
-		{
-			Portal		p = SPI_cursor_find(streams[i].portal);
-
-			if (p != NULL && PortalIsValid(p))
-				SPI_cursor_close(p);
-			streams[i].in_use = false;
-		}
-	}
-	spi_active = false;
-	spi_epoch++;
-}
-
-/*
- * Throw a Pure sql::error exception directly (no ereport, nothing to unwind on
- * the PostgreSQL side). Used by the stream fetch when its cursor is no longer
- * valid: this unwinds Pure frames, it does not longjmp through them. Does not
- * return.
- */
-static void
-throw_sql_error(const char *sqlstate, const char *msg)
-{
-	pure_expr  *e = pure_symbol(sym_sql_error);
-
-	e = pure_app(e, pure_cstring_dup(sqlstate));
-	e = pure_app(e, pure_cstring_dup(msg));
-	pure_throw(e);
-	pg_unreachable();
-}
-
-/*
- * sql::stream opens a cursor and hands back a small integer handle into the
- * per-call stream registry. The lazy Pure wrapper (see the interpreter setup)
- * drives it with pg_pure_spi_stream_fetch. The cursor is valid only for this
- * function call: call_function closes it and bumps spi_epoch before
- * SPI_finish, so a handle forced after the call returned fails the epoch check
- * in fetch and throws. Returns the handle as a Pure int.
+ * Open the cursor behind sql::stream and return its slot, which the lazy Pure
+ * wrapper (see sql_prelude) passes to pg_pure_spi_stream_fetch.
  */
 pure_expr *
-pg_pure_spi_stream_open(const char *sql, pure_expr *params)
+pg_pure_spi_stream_open(pure_expr *sql, pure_expr *params)
 {
-	int			slot;
-	size_t		np = 0;
-	pure_expr **pe = NULL;
-	SPIPlanPtr	plan;
-	Oid		   *argtypes = NULL;
-	Datum	   *values = NULL;
-	char	   *nulls = NULL;
-	Portal		portal;
-
-	if (params && !pure_is_listv(params, &np, &pe))
-		throw_sql_error("42804", "pg_pure stream parameters must be a list");
-
-	for (slot = 0; slot < PG_PURE_MAX_STREAMS; slot++)
-		if (!streams[slot].in_use)
-			break;
-	if (slot == PG_PURE_MAX_STREAMS)
-	{
-		if (pe)
-			free(pe);
-		throw_sql_error("53400", "too many open pg_pure streams");
-	}
-
-	if (np > 0)
-	{
-		argtypes = palloc(sizeof(Oid) * np);
-		values = palloc(sizeof(Datum) * np);
-		nulls = palloc(np);
-		for (size_t i = 0; i < np; i++)
-			pure_param_to_datum(pe[i], &argtypes[i], &values[i], &nulls[i]);
-	}
-	if (pe)
-		free(pe);
-
-	/*
-	 * Open the cursor at the SPI-connection level (not inside a per-query
-	 * subtransaction), so it lives for the whole function call. A saved plan
-	 * from the cache backs it. SPI rejects a non-SELECT as a cursor.
-	 */
-	plan = spi_cached_plan(sql, (int) np, argtypes);
-	if (plan == NULL)
-	{
-		plan = SPI_prepare(sql, (int) np, argtypes);
-		if (plan == NULL)
-			throw_sql_error("42601",
-							psprintf("pg_pure stream: %s",
-									 SPI_result_code_string(SPI_result)));
-	}
-	snprintf(streams[slot].portal, sizeof streams[slot].portal,
-			 "pgpure_stream_%d_%d", MyProcPid, slot);
-	portal = SPI_cursor_open(streams[slot].portal, plan, values, nulls, false);
-	if (portal == NULL)
-		throw_sql_error("34000", "pg_pure stream: could not open the cursor");
-
-	streams[slot].in_use = true;
-	streams[slot].epoch = spi_epoch;
-	streams[slot].done = false;
-	return pure_int(slot);
+	return run_sql(SQL_OPEN, sql, params, 0);
 }
 
-/*
- * Fetch the next batch of a stream and return it as a Pure list, or [] at the
- * end. The safety checks run first and throw a Pure sql::error if the cursor
- * is no longer usable (the call that opened it has returned, so the portal was
- * dropped): the portal is found fresh by name, never from a stored pointer, so
- * a force after the call cannot touch freed memory.
- */
+/* Return the next batch of a stream as a Pure list, or [] at the end. */
 pure_expr *
-pg_pure_spi_stream_fetch(int32_t handle)
+pg_pure_spi_stream_fetch(int32_t slot)
 {
-	StreamState *s;
-	Portal		portal;
-	pure_expr  *rows;
-
-	if (handle < 0 || handle >= PG_PURE_MAX_STREAMS || !streams[handle].in_use)
-		throw_sql_error("34000", "pg_pure stream: invalid handle");
-	s = &streams[handle];
-
-	/* The call that opened the cursor has ended: the portal is gone. */
-	if (s->epoch != spi_epoch || !spi_active)
+	if (slot < 0 || slot >= PG_PURE_MAX_STREAMS || current.id == 0 ||
+		streams[slot].call_id != current.id)
 		throw_sql_error("55000",
-						"pg_pure stream used after its function returned");
-	if (s->done)
+						"pg_pure stream used outside the function call that opened it");
+	if (streams[slot].done)
 		return pure_listv(0, NULL);
-
-	/* Find the portal fresh by name; never dereference a stored pointer. */
-	portal = SPI_cursor_find(s->portal);
-	if (portal == NULL || !PortalIsValid(portal))
-		throw_sql_error("34000", "pg_pure stream: the cursor is no longer open");
-
-	SPI_cursor_fetch(portal, true, PG_PURE_STREAM_BATCH);
-	if (SPI_processed == 0)
-	{
-		s->done = true;
-		return pure_listv(0, NULL);
-	}
-	rows = spi_tuptable_to_list(SPI_processed);
-	return rows;
-}
-
-/*
- * Trigger row/info externs. The compiled trigger wrapper calls these to bind
- * new, old and tg, so the compound values they return are built inside the
- * body's Pure evaluation frame (building a list or tuple needs an active
- * frame). new and old return a list of (key, value) tuples, or sql::null when
- * the event has no such row; tg always returns its list of fields. The
- * wrapper canonicalizes each into a record.
- */
-pure_expr *
-pg_pure_trig_new(int32_t ignore)
-{
-	TriggerData *td = current_trigdata;
-	HeapTuple	tup = NULL;
-
-	(void) ignore;
-	if (td && TRIGGER_FIRED_FOR_ROW(td->tg_event))
-	{
-		if (TRIGGER_FIRED_BY_INSERT(td->tg_event))
-			tup = td->tg_trigtuple;
-		else if (TRIGGER_FIRED_BY_UPDATE(td->tg_event))
-			tup = td->tg_newtuple;
-	}
-	if (!tup)
-		return pure_symbol(sym_sql_null);
-	return tuple_to_pure_record(tup, td->tg_relation->rd_att);
-}
-
-pure_expr *
-pg_pure_trig_old(int32_t ignore)
-{
-	TriggerData *td = current_trigdata;
-	HeapTuple	tup = NULL;
-
-	(void) ignore;
-	if (td && TRIGGER_FIRED_FOR_ROW(td->tg_event))
-	{
-		if (TRIGGER_FIRED_BY_UPDATE(td->tg_event) ||
-			TRIGGER_FIRED_BY_DELETE(td->tg_event))
-			tup = td->tg_trigtuple;
-	}
-	if (!tup)
-		return pure_symbol(sym_sql_null);
-	return tuple_to_pure_record(tup, td->tg_relation->rd_att);
-}
-
-pure_expr *
-pg_pure_trig_tg(int32_t ignore)
-{
-	(void) ignore;
-	if (!current_trigdata)
-		return pure_symbol(sym_sql_null);
-	return trigger_info_record(current_trigdata);
+	return run_sql(SQL_FETCH, NULL, NULL, slot);
 }
 
 /* --- type mapping ------------------------------------------------------ */
+
+/* The most fractional digits a numeric can store; not in a public header. */
+#define PG_PURE_NUMERIC_MAX_SCALE	16383
+
+/*
+ * Values are converted with libpure's constructors only, never pure_eval():
+ * when no evaluation is running, pure_eval() frees every value not yet
+ * referenced, including the arguments already built for the coming call.
+ */
 
 static bool
 type_supported(Oid t)
@@ -977,67 +967,70 @@ type_supported(Oid t)
 
 /*
  * numeric -> Pure. An integral numeric becomes a Pure bigint (exact); a
- * fractional one becomes an exact rational num % den (needs the math module).
- * NaN and +/-Infinity have no rational form and become doubles. Nothing is
- * rounded. Built as text handed to pure_eval so we need no GMP headers here.
+ * fractional one becomes an exact rational num % den in lowest terms, as the
+ * math module writes it. NaN and +/-Infinity have no rational form and become
+ * doubles. Nothing is rounded.
  */
 static pure_expr *
 numeric_to_pure(Datum d)
 {
 	Numeric		n = DatumGetNumeric(d);
 	char	   *s;
+	char	   *dot;
+	mpz_t		num,
+				den,
+				gcd;
 	pure_expr  *x;
-	StringInfoData buf;
 
 	if (numeric_is_nan(n) || numeric_is_inf(n))
 		return pure_double(DatumGetFloat8(DirectFunctionCall1(numeric_float8, d)));
 
+	/* Read the digits as an integer over a power of ten. */
 	s = DatumGetCString(DirectFunctionCall1(numeric_out, d));
-	initStringInfo(&buf);
-	if (strchr(s, '.') == NULL && strchr(s, 'e') == NULL && strchr(s, 'E') == NULL)
-		/* Integral: a bigint literal, e.g. 42L. */
-		appendStringInfo(&buf, "%sL", s);
+	dot = strchr(s, '.');
+	mpz_init(den);
+	mpz_ui_pow_ui(den, 10, dot ? strlen(dot + 1) : 0);
+	if (dot)
+		memmove(dot, dot + 1, strlen(dot));
+	if (mpz_init_set_str(num, s, 10) != 0)
+		elog(ERROR, "could not parse numeric \"%s\"", s);
+	pfree(s);
+
+	mpz_init(gcd);
+	mpz_gcd(gcd, num, den);
+	mpz_divexact(num, num, gcd);
+	mpz_divexact(den, den, gcd);
+	mpz_clear(gcd);
+	if (mpz_cmp_ui(den, 1) == 0)
+		x = pure_mpz(num);
 	else
 	{
-		/*
-		 * Fractional: rational (mantissa * 10^-scale), e.g. 12.5 becomes
-		 * 125L%10L, which math normalizes to 25L%2L. Build it from the digits
-		 * so no double is involved.
-		 */
-		char	   *dot = strchr(s, '.');
-		int			scale = dot ? (int) strlen(dot + 1) : 0;
-		char	   *digits = palloc(strlen(s) + 1);
-		char	   *w = digits;
-		bool		neg = (*s == '-');
-		char	   *m;
+		pure_expr  *args[2];
+		pure_expr  *exc = NULL;
 
-		for (char *r = s; *r; r++)
-			if (*r != '.' && *r != '-' && *r != '+')
-				*w++ = *r;
-		*w = '\0';
-		/*
-		 * Strip leading zeros from the mantissa: Pure reads a literal with a
-		 * leading zero (0333) as octal, so 0.333 would become 219%1000, and a
-		 * mantissa with an 8 or 9 digit (0.123...) fails to parse at all. Keep
-		 * at least one digit.
-		 */
-		m = digits;
-		while (m[0] == '0' && m[1] != '\0')
-			m++;
-		/* scale is bounded by numeric's digit count, so 10^scale as a literal is fine. */
-		appendStringInfo(&buf, "%s%sL%%1", neg ? "-" : "", m);
-		for (int i = 0; i < scale; i++)
-			appendStringInfoChar(&buf, '0');
-		appendStringInfoString(&buf, "L");
+		args[0] = pure_mpz(num);
+		args[1] = pure_mpz(den);
+
+		x = pure_appxv(pure_symbol(pure_sym("%")), 2, args, &exc);
+		if (exc)
+			pure_freenew(exc);
 	}
-	x = pure_eval(buf.data);
-	pfree(buf.data);
-	pfree(s);
+	mpz_clear(num);
+	mpz_clear(den);
+	if (!x)
+		elog(ERROR, "could not build a Pure rational");
+	return x;
+}
+
+/* libpure returns no matrix if it cannot allocate one. */
+static pure_expr *
+check_matrix(pure_expr *x)
+{
 	if (!x)
 		ereport(ERROR,
-				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-				 errmsg("pg_pure: cannot represent numeric value as a Pure number"),
-				 errhint("A rational result needs the math module; it is loaded by default via pg_pure.using.")));
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("out of memory"),
+				 errdetail("Failed to create a Pure matrix.")));
 	return x;
 }
 
@@ -1055,55 +1048,22 @@ float8array_to_pure(Datum d)
 	ArrayType  *a = DatumGetArrayTypeP(d);
 	int			ndim = ARR_NDIM(a);
 	int		   *dims = ARR_DIMS(a);
-	uint32_t	n,
-				m;
-	Datum	   *elems;
-	bool	   *nulls;
-	int			nelems;
-	double	   *buf;
-	pure_expr  *x;
 
-	if (ARR_ELEMTYPE(a) != FLOAT8OID)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("pg_pure: only float8[] arrays are supported")));
 	if (ndim == 0)
-		return matrix_from_double_array(0, 0, NULL);	/* empty matrix */
+		return matrix_from_double_array(0, 0, NULL);
 	if (ndim > 2)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_pure: float8[] with more than 2 dimensions is not supported")));
-
-	deconstruct_array(a, FLOAT8OID, sizeof(float8), FLOAT8PASSBYVAL, 'd',
-					  &elems, &nulls, &nelems);
-	for (int i = 0; i < nelems; i++)
-		if (nulls[i])
-			ereport(ERROR,
-					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-					 errmsg("pg_pure: a float8[] passed to Pure must not contain NULL elements")));
-
-	if (ndim == 1)
-	{
-		n = 1;
-		m = (uint32_t) dims[0];
-	}
-	else
-	{
-		n = (uint32_t) dims[0];
-		m = (uint32_t) dims[1];
-	}
-	buf = palloc(sizeof(double) * (nelems ? nelems : 1));
-	for (int i = 0; i < nelems; i++)
-		buf[i] = DatumGetFloat8(elems[i]);
-	x = matrix_from_double_array(n, m, buf);	/* copies buf */
-	pfree(buf);
-	pfree(elems);
-	pfree(nulls);
-	if (!x)
+	if (array_contains_nulls(a))
 		ereport(ERROR,
-				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-				 errmsg("pg_pure: could not build a Pure matrix from the float8[]")));
-	return x;
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("pg_pure: a float8[] passed to Pure must not contain NULL elements")));
+
+	/* Without NULLs the elements are a plain C array; it is copied. */
+	return check_matrix(matrix_from_double_array(ndim == 1 ? 1 : dims[0],
+												 ndim == 1 ? dims[0] : dims[1],
+												 ARR_DATA_PTR(a)));
 }
 
 /*
@@ -1123,68 +1083,24 @@ bytea_to_pure(Datum d)
 
 	if (n == 0)
 		return matrix_from_int_array(0, 0, NULL);
-	ints = palloc(sizeof(int) * n);
+	ints = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(int) * (Size) n);
 	for (uint32_t i = 0; i < n; i++)
 		ints[i] = p[i];
 	x = matrix_from_int_array(1, n, ints);	/* copies ints */
 	pfree(ints);
-	if (!x)
-		ereport(ERROR,
-				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
-				 errmsg("pg_pure: could not build a Pure matrix from the bytea")));
-	return x;
-}
-
-/*
- * Pure -> bytea. The value must be a Pure int matrix (or int vector); each
- * element is one byte and must be in 0..255, else the value does not fit a
- * byte and it is an error (never a silent truncation). Returns false on a
- * type mismatch so the caller reports it; sets *overflow for an out-of-range
- * element.
- */
-static bool
-pure_to_bytea(pure_expr *x, Datum *d, bool *overflow)
-{
-	void	   *mp;
-	uint32_t	sz;
-	int		   *ints;
-	bytea	   *b;
-	unsigned char *w;
-
-	if (!pure_is_int_matrix(x, &mp))
-		return false;
-	sz = matrix_size(x);
-	b = (bytea *) palloc(VARHDRSZ + (sz ? sz : 0));
-	SET_VARSIZE(b, VARHDRSZ + sz);
-	if (sz == 0)
-	{
-		*d = PointerGetDatum(b);
-		return true;
-	}
-	ints = palloc(sizeof(int) * sz);
-	matrix_to_int_array(ints, x);	/* respects stride */
-	w = (unsigned char *) VARDATA(b);
-	for (uint32_t i = 0; i < sz; i++)
-	{
-		if (ints[i] < 0 || ints[i] > 255)
-		{
-			pfree(ints);
-			pfree(b);
-			*overflow = true;
-			return false;
-		}
-		w[i] = (unsigned char) ints[i];
-	}
-	pfree(ints);
-	*d = PointerGetDatum(b);
-	return true;
+	return check_matrix(x);
 }
 
 static pure_expr *
 datum_to_pure(Datum d, bool isnull, Oid type)
 {
+	Oid			out;
+	bool		isvarlena;
+	char	   *s;
+	pure_expr  *x;
+
 	if (isnull)
-		return pure_symbol(sym_sql_null);
+		return pure_symbol(current.interp->sym_null);
 	type = getBaseType(type);	/* a domain converts as its base type */
 	switch (type)
 	{
@@ -1207,149 +1123,251 @@ datum_to_pure(Datum d, bool isnull, Oid type)
 		case BYTEAOID:
 			return bytea_to_pure(d);
 		default:
-			{
-				/* text, varchar, and (via SPI) any other type: its text form */
-				Oid			out;
-				bool		isvarlena;
-				char	   *s;
-				pure_expr  *x;
-
-				getTypeOutputInfo(type, &out, &isvarlena);
-				s = OidOutputFunctionCall(out, d);
-				x = pure_string_dup(s);
-				pfree(s);
-				return x;
-			}
+			/* text, varchar, and in rows any other type: its text form */
+			getTypeOutputInfo(type, &out, &isvarlena);
+			s = OidOutputFunctionCall(out, d);
+			x = pure_string_dup(to_utf8(s));
+			pfree(s);
+			return x;
 	}
 }
 
 /*
  * Extract a 64-bit integer from a Pure int or bigint. Returns false if x is
- * neither, or if a bigint does not fit in int64.
+ * neither; sets *overflow, and returns false, for a bigint that does not fit.
  */
 static bool
-pure_to_int64(pure_expr *x, int64 *out)
+pure_to_int64(pure_expr *x, int64 *out, bool *overflow)
 {
 	int32_t		i;
-	char	   *s;
-	ErrorSaveContext escontext = {T_ErrorSaveContext};
-	Datum		v;
+	mpz_t		z;
 
 	if (pure_is_int(x, &i))
 	{
 		*out = i;
 		return true;
 	}
-	if (!pure_is_mpz(x, NULL))
+	if (!pure_is_mpz(x, &z))
 		return false;
+	*overflow = !mpz_fits_slong_p(z);
+	*out = mpz_get_si(z);
+	mpz_clear(z);
+	return !*overflow;
+}
 
-	/*
-	 * A bigint: parse its printed form (e.g. "123L") with int8in, which
-	 * range-checks into int64. Strip the trailing 'L'. pure_get_int64
-	 * truncates silently, so it is not used here.
-	 */
-	s = str(x);
-	if (s == NULL)
-		return false;
-	for (char *q = s; *q; q++)
-		if (*q == 'L')
-		{
-			*q = '\0';
-			break;
-		}
-	if (!DirectInputFunctionCallSafe(int8in, s, InvalidOid, -1,
-									 (Node *) &escontext, &v))
+/* z * 10^-scale in decimal notation, exactly. */
+static char *
+mpz_to_decimal(const mpz_t z, int scale)
+{
+	StringInfoData buf;
+	char	   *digits = palloc(mpz_sizeinbase(z, 10) + 2);
+	char	   *p = digits;
+	int			len;
+
+	mpz_get_str(digits, 10, z);
+	initStringInfo(&buf);
+	if (*p == '-')
+		appendStringInfoChar(&buf, *p++);
+	len = strlen(p);
+	if (len <= scale)
 	{
-		free(s);
-		return false;
+		appendStringInfoString(&buf, "0.");
+		appendStringInfoSpaces(&buf, scale - len);
+		for (char *c = strchr(buf.data, '.') + 1; *c; c++)
+			*c = '0';
+		appendStringInfoString(&buf, p);
 	}
-	free(s);
-	if (escontext.error_occurred)
+	else
+	{
+		appendBinaryStringInfo(&buf, p, len - scale);
+		if (scale > 0)
+			appendStringInfo(&buf, ".%s", p + len - scale);
+	}
+	pfree(digits);
+	return buf.data;
+}
+
+/*
+ * num/den (den > 0) in decimal notation. The expansion ends exactly when den
+ * has no prime factor but 2 and 5, and then needs as many fractional digits as
+ * the larger of the two exponents; that case is exact. Any other fraction is
+ * rounded, half away from zero, to the most digits numeric displays.
+ */
+static char *
+rational_to_decimal(mpz_t num, mpz_t den, bool *overflow)
+{
+	mpz_t		rest,
+				five,
+				pow;
+	unsigned long twos = mpz_scan1(den, 0);
+	unsigned long fives;
+	unsigned long scale;
+	char	   *decimal = NULL;
+
+	mpz_init(rest);
+	mpz_init(pow);
+	mpz_init_set_ui(five, 5);
+	mpz_tdiv_q_2exp(rest, den, twos);
+	fives = mpz_remove(rest, rest, five);
+	scale = Max(twos, fives);
+	if (mpz_cmp_ui(rest, 1) == 0 && scale > PG_PURE_NUMERIC_MAX_SCALE)
+		*overflow = true;
+	else
+	{
+		if (mpz_cmp_ui(rest, 1) != 0)
+			scale = NUMERIC_MAX_DISPLAY_SCALE;
+		mpz_ui_pow_ui(pow, 10, scale);
+		mpz_mul(num, num, pow);
+		/* Rounding adds half the divisor; an exact quotient is unchanged. */
+		mpz_tdiv_q_2exp(pow, den, 1);
+		if (mpz_sgn(num) < 0)
+			mpz_sub(num, num, pow);
+		else
+			mpz_add(num, num, pow);
+		mpz_tdiv_q(num, num, den);
+		decimal = mpz_to_decimal(num, (int) scale);
+	}
+	mpz_clear(rest);
+	mpz_clear(five);
+	mpz_clear(pow);
+	return decimal;
+}
+
+static bool
+pure_to_numeric(pure_expr *x, Datum *d, bool *overflow)
+{
+	mpz_t		z[2];
+	double		f;
+	int32_t		i;
+	char	   *decimal = NULL;
+
+	if (pure_is_int(x, &i))
+	{
+		*d = NumericGetDatum(int64_to_numeric(i));
+		return true;
+	}
+	/* float8_numeric() would keep 15 digits, too few for some doubles. */
+	if (pure_is_double(x, &f))
+		decimal = double_to_shortest_decimal(f);
+	else if (pure_is_mpz(x, &z[0]))
+	{
+		decimal = mpz_to_decimal(z[0], 0);
+		mpz_clear(z[0]);
+	}
+	else if (pure_is_rationalz(x, z))
+	{
+		if (mpz_sgn(z[1]) > 0)
+			decimal = rational_to_decimal(z[0], z[1], overflow);
+		mpz_clear(z[0]);
+		mpz_clear(z[1]);
+	}
+	if (!decimal)
 		return false;
-	*out = DatumGetInt64(v);
+	/* This may ereport, so the mpz values are gone by now. */
+	*d = DirectFunctionCall3(numeric_in, CStringGetDatum(decimal),
+							 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+	pfree(decimal);
 	return true;
 }
 
 /*
- * Clean one part (numerator or denominator) of a Pure rational's printed form
- * in place: drop the L bigint markers and the parentheses Pure puts around a
- * negative numerator ((-15432L) -> -15432). Returns the first kept character,
- * since a leading '(' is skipped rather than shifted.
+ * Get the dimensions of a Pure matrix and return its number of elements, which
+ * must not exceed limit. matrix_size() is no help: it wraps at 2^32.
  */
-static char *
-clean_rational_part(char *s)
+static int
+matrix_elements(pure_expr *x, Size limit, int *rows, int *cols)
 {
-	char	   *w = s;
-	char	   *start = s;
-	bool		seen = false;
+	pure_expr  *dim = matrix_dim(x);
+	pure_expr **de = NULL;
+	size_t		ndims = 0;
+	bool		ok;
 
-	for (char *r = s; *r; r++)
-	{
-		if (*r == 'L' || *r == '(' || *r == ')' || *r == ' ')
-			continue;
-		if (!seen)
-		{
-			start = w;
-			seen = true;
-		}
-		*w++ = *r;
-	}
-	*w = '\0';
-	return start;
+	ok = dim && pure_is_tuplev(dim, &ndims, &de) && ndims == 2 &&
+		pure_is_int(de[0], rows) && pure_is_int(de[1], cols);
+	free(de);
+	if (dim)
+		pure_freenew(dim);
+	if (!ok || *rows < 0 || *cols < 0 || (uint64) *rows * (uint64) *cols > limit)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("a Pure matrix is too large to convert")));
+	return *rows * *cols;
 }
 
 /*
- * The exact number of fractional digits a rational num/den needs, when den is
- * a positive integer: den must divide 10^k for some k, and the smallest such
- * k is max(v2, v5) where v2 and v5 are how many times 2 and 5 divide den.
- * Returns that k, or -1 if den has any other prime factor (the fraction does
- * not terminate in decimal, so no finite scale is exact).
- *
- * den arrives as a numeric Datum because a normalized remat like 15432%125
- * (from 123.456) no longer has a power-of-ten denominator; the old
- * digit-count heuristic rounded such values. This factors den directly.
+ * A Pure double matrix becomes a float8[]: a 1-row matrix a 1-D array, any
+ * other shape a 2-D n-by-m array. Anything else, a symbolic or int matrix
+ * included, is a type mismatch.
  */
-static int
-terminating_scale(Datum den)
+static bool
+pure_to_float8array(pure_expr *x, Datum *d)
 {
-	Datum		zero = DirectFunctionCall1(int4_numeric, Int32GetDatum(0));
-	Datum		two = DirectFunctionCall1(int4_numeric, Int32GetDatum(2));
-	Datum		five = DirectFunctionCall1(int4_numeric, Int32GetDatum(5));
-	Datum		one = DirectFunctionCall1(int4_numeric, Int32GetDatum(1));
-	Datum		v = den;
-	int			v2 = 0,
-				v5 = 0;
+	void	   *mp;
+	int			rows,
+				cols,
+				sz;
+	double	   *buf;
+	Datum	   *elems;
 
-	/* Divide out all factors of 2, then all factors of 5. */
-	for (;;)
+	if (!pure_is_double_matrix(x, &mp))
+		return false;
+	sz = matrix_elements(x, MaxArraySize, &rows, &cols);
+	buf = palloc(sizeof(double) * (sz ? sz : 1));
+	matrix_to_double_array(buf, x); /* row-major; respects stride */
+	elems = palloc(sizeof(Datum) * (sz ? sz : 1));
+	for (int i = 0; i < sz; i++)
+		elems[i] = Float8GetDatum(buf[i]);
+	if (rows <= 1)
+		*d = PointerGetDatum(construct_array(elems, sz, FLOAT8OID,
+											 sizeof(float8), FLOAT8PASSBYVAL, 'd'));
+	else
 	{
-		Datum		r = DirectFunctionCall2(numeric_mod, v, two);
+		int			dims[2] = {rows, cols};
+		int			lbs[2] = {1, 1};
 
-		if (DatumGetBool(DirectFunctionCall2(numeric_ne, r, zero)))
-			break;
-		v = DirectFunctionCall2(numeric_div_trunc, v, two);
-		v2++;
+		*d = PointerGetDatum(construct_md_array(elems, NULL, 2, dims, lbs, FLOAT8OID,
+												sizeof(float8), FLOAT8PASSBYVAL, 'd'));
 	}
-	for (;;)
+	pfree(buf);
+	pfree(elems);
+	return true;
+}
+
+/*
+ * Pure -> bytea. The value must be a Pure int matrix; an element outside
+ * 0..255 does not fit a byte and sets *overflow.
+ */
+static bool
+pure_to_bytea(pure_expr *x, Datum *d, bool *overflow)
+{
+	void	   *mp;
+	int			rows,
+				cols,
+				sz;
+	int		   *ints;
+	bytea	   *b;
+
+	if (!pure_is_int_matrix(x, &mp))
+		return false;
+	sz = matrix_elements(x, MaxAllocSize - VARHDRSZ, &rows, &cols);
+	b = palloc(VARHDRSZ + (Size) sz);
+	SET_VARSIZE(b, VARHDRSZ + sz);
+	ints = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(int) * ((Size) sz + 1));
+	matrix_to_int_array(ints, x);	/* respects stride */
+	for (int i = 0; i < sz && !*overflow; i++)
 	{
-		Datum		r = DirectFunctionCall2(numeric_mod, v, five);
-
-		if (DatumGetBool(DirectFunctionCall2(numeric_ne, r, zero)))
-			break;
-		v = DirectFunctionCall2(numeric_div_trunc, v, five);
-		v5++;
+		*overflow = ints[i] < 0 || ints[i] > 255;
+		VARDATA(b)[i] = (char) ints[i];
 	}
-	/* What remains must be 1 for the fraction to terminate. */
-	if (DatumGetBool(DirectFunctionCall2(numeric_ne, v, one)))
-		return -1;
-	return v2 > v5 ? v2 : v5;
+	pfree(ints);
+	*d = PointerGetDatum(b);
+	return !*overflow;
 }
 
 /*
  * Pure -> Datum, range-checked. Returns false if x has no representation in
- * type (the caller reports a type mismatch) and sets *overflow when x is the
- * right kind of number but out of the type's range (the caller raises
- * numeric_value_out_of_range).
+ * type, and sets *overflow if that is because x is the right kind of value but
+ * too large. type must be a supported base type.
  */
 static bool
 pure_to_datum(pure_expr *x, Oid type, Datum *d, bool *isnull, bool *overflow)
@@ -1357,373 +1375,246 @@ pure_to_datum(pure_expr *x, Oid type, Datum *d, bool *isnull, bool *overflow)
 	int32_t		i;
 	double		f;
 	const char *s;
-	int32_t		sym;
-	int64		n64;
+	int64		n;
 
-	*isnull = false;
 	*overflow = false;
-	/* A domain converts as its base type; the caller runs the constraint. */
-	type = getBaseType(type);
-	if (pure_is_symbol(x, &sym) && sym == sym_sql_null)
-	{
-		*isnull = true;
+	*isnull = is_sql_null(x);
+	*d = (Datum) 0;
+	if (*isnull)
 		return true;
-	}
 	switch (type)
 	{
 		case INT2OID:
-			if (!pure_to_int64(x, &n64))
+			if (!pure_to_int64(x, &n, overflow))
 				return false;
-			if (n64 < PG_INT16_MIN || n64 > PG_INT16_MAX)
-				return (*overflow = true), false;
-			*d = Int16GetDatum((int16) n64);
-			return true;
+			*overflow = n < PG_INT16_MIN || n > PG_INT16_MAX;
+			*d = Int16GetDatum((int16) n);
+			return !*overflow;
 		case INT4OID:
-			if (!pure_to_int64(x, &n64))
+			if (!pure_to_int64(x, &n, overflow))
 				return false;
-			if (n64 < PG_INT32_MIN || n64 > PG_INT32_MAX)
-				return (*overflow = true), false;
-			*d = Int32GetDatum((int32) n64);
+			*overflow = n < PG_INT32_MIN || n > PG_INT32_MAX;
+			*d = Int32GetDatum((int32) n);
+			return !*overflow;
+		case INT8OID:
+			if (!pure_to_int64(x, &n, overflow))
+				return false;
+			*d = Int64GetDatum(n);
 			return true;
 		case BOOLOID:
 			if (!pure_is_int(x, &i))
 				return false;
 			*d = BoolGetDatum(i != 0);
 			return true;
-		case INT8OID:
-			if (!pure_to_int64(x, &n64))
-				return false;
-			*d = Int64GetDatum(n64);
-			return true;
 		case FLOAT4OID:
 		case FLOAT8OID:
-			if (pure_is_double(x, &f))
-				;
-			else if (pure_to_int64(x, &n64))
-				f = (double) n64;
-			else
-				return false;
-			*d = type == FLOAT4OID ? Float4GetDatum((float4) f) : Float8GetDatum(f);
-			return true;
-		case NUMERICOID:
+			if (!pure_is_double(x, &f))
 			{
-				/*
-				 * Exact where Pure is exact. A double goes through
-				 * float8_numeric. An int or bigint prints as "123L" and a
-				 * rational as "25L%2L"; parse those into numerics with no
-				 * double in between.
-				 */
-				char	   *t;
-				char	   *pct;
-
-				if (pure_is_double(x, &f))
-				{
-					*d = DirectFunctionCall1(float8_numeric, Float8GetDatum(f));
-					return true;
-				}
-				if (!pure_is_mpz(x, NULL) && !pure_is_int(x, &i))
-				{
-					/* Could still be a rational application %\ x y. */
-					pure_expr  *f1,
-							   *a1;
-
-					if (!pure_is_app(x, &f1, &a1))
-						return false;
-				}
-				t = str(x);
-				if (t == NULL)
-					return false;
-				pct = strchr(t, '%');
-				if (pct == NULL)
-				{
-					/* integral bigint/int: "123L" -> numeric */
-					char	   *num = pstrdup(t);
-
-					for (char *p = num; *p; p++)
-						if (*p == 'L')
-							*p = '\0';
-					*d = DirectFunctionCall3(numeric_in, CStringGetDatum(num),
-											 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-					pfree(num);
-				}
+				/* As in SQL, an exact number becomes the nearest float. */
+				if (pure_is_int(x, &i))
+					f = i;
+				else if (pure_to_numeric(x, d, overflow))
+					f = DatumGetFloat8(DirectFunctionCall1(numeric_float8, *d));
 				else
-				{
-					/*
-					 * Rational "NUM L % DEN L". numeric_div picks a result scale
-					 * from the operand magnitudes, which for large operands
-					 * rounds the fraction away. Force a scale wide enough: for a
-					 * numeric_to_pure builds mantissa % 10^k, but the math module
-					 * returns the rational in lowest terms, so the denominator is no
-					 * longer a power of ten (123.456 comes back as 15432 % 125). The
-					 * exact number of fractional digits is therefore derived from the
-					 * denominator's factors of 2 and 5, not its digit count. A
-					 * non-terminating rational (1 % 3) has no finite exact scale and is
-					 * rounded to a display scale, as numeric division always is.
-					 */
-					char	   *num = pstrdup(t);
-					char	   *den;
-					int			scale;
-					Datum		nn,
-								dd,
-								q;
-
-					den = strchr(num, '%');
-					*den++ = '\0';
-
-					/*
-					 * Pure prints a rational as NUM L % DEN L, and wraps a negative
-					 * numerator in parentheses: (-15432L)%125L. Strip the L markers
-					 * and the parentheses, in place, from both parts.
-					 */
-					num = clean_rational_part(num);
-					den = clean_rational_part(den);
-					nn = DirectFunctionCall3(numeric_in, CStringGetDatum(num),
-											 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-					dd = DirectFunctionCall3(numeric_in, CStringGetDatum(den),
-											 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-
-					/*
-					 * The exact fractional-digit count if the fraction terminates;
-					 * otherwise a display scale so a repeating fraction still returns
-					 * a sensible rounded value.
-					 */
-					scale = terminating_scale(dd);
-					if (scale < 0)
-						scale = NUMERIC_MAX_DISPLAY_SCALE;
-					else if (scale > NUMERIC_MAX_DISPLAY_SCALE)
-						scale = NUMERIC_MAX_DISPLAY_SCALE;
-
-					/*
-					 * numeric_div chooses its result scale from the operand
-					 * magnitudes, which for a large numerator drops the last
-					 * fractional digits. Give the dividend that many fractional
-					 * digits up front (append a point and scale zeros) so the
-					 * quotient carries them, then round to the exact scale.
-					 */
-					{
-						StringInfoData nbuf;
-
-						initStringInfo(&nbuf);
-						appendStringInfoString(&nbuf, num);
-						appendStringInfoChar(&nbuf, '.');
-						for (int z = 0; z < scale; z++)
-							appendStringInfoChar(&nbuf, '0');
-						nn = DirectFunctionCall3(numeric_in, CStringGetDatum(nbuf.data),
-												 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-						pfree(nbuf.data);
-					}
-					q = DirectFunctionCall2(numeric_div, nn, dd);
-					*d = DirectFunctionCall2(numeric_round, q, Int32GetDatum(scale));
-					pfree(num);
-				}
-				free(t);
-				return true;
+					return false;
 			}
+			if (type == FLOAT8OID)
+				*d = Float8GetDatum(f);
+			else
+			{
+				float4		f4 = (float4) f;
+
+				*overflow = (isinf(f4) && !isinf(f)) || (f4 == 0 && f != 0);
+				*d = Float4GetDatum(f4);
+			}
+			return !*overflow;
+		case NUMERICOID:
+			return pure_to_numeric(x, d, overflow);
 		case TEXTOID:
 		case VARCHAROID:
+
 			/*
 			 * A text result must be a Pure string. An application that no rule
 			 * matched is a normal form (not a string), and turning it into
 			 * text with str would hide a type error as wrong text.
 			 */
-			if (pure_is_string(x, &s))
-			{
-				*d = type == TEXTOID ? CStringGetTextDatum(s)
-					: DirectFunctionCall3(varcharin, CStringGetDatum(s),
-										  ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
-				return true;
-			}
-			return false;
+			if (!pure_is_string(x, &s))
+				return false;
+			*d = CStringGetTextDatum(from_utf8(s)); /* varchar has the same layout */
+			return true;
 		case FLOAT8ARRAYOID:
-			{
-				/*
-				 * A Pure double matrix becomes a float8[]: a 1-row matrix a
-				 * 1-D array, any other shape a 2-D n-by-m array (row-major,
-				 * which matrix_to_double_array produces). Anything that is not
-				 * a double matrix (a symbolic or int matrix, a scalar, an
-				 * unmatched application) is a type mismatch.
-				 */
-				void	   *mp;
-				pure_expr  *dimx;
-				int32_t		nrows,
-							ncols;
-				uint32_t	 sz;
-				double	   *buf;
-				Datum	   *elems;
-				ArrayType  *arr;
-
-				if (!pure_is_double_matrix(x, &mp))
-					return false;
-				/* matrix_dim returns the pair (rows, cols). */
-				dimx = matrix_dim(x);
-				if (!dimx)
-					return false;
-				{
-					size_t		ndims;
-					pure_expr **de;
-
-					if (!pure_is_tuplev(dimx, &ndims, &de) || ndims != 2 ||
-						!pure_is_int(de[0], &nrows) || !pure_is_int(de[1], &ncols))
-					{
-						if (ndims && de)
-							free(de);
-						pure_freenew(dimx);
-						return false;
-					}
-					free(de);
-					pure_freenew(dimx);
-				}
-				sz = matrix_size(x);
-				buf = palloc(sizeof(double) * (sz ? sz : 1));
-				matrix_to_double_array(buf, x);	/* respects stride */
-				elems = palloc(sizeof(Datum) * (sz ? sz : 1));
-				for (uint32_t i = 0; i < sz; i++)
-					elems[i] = Float8GetDatum(buf[i]);
-				if (nrows <= 1)
-					arr = construct_array(elems, (int) sz, FLOAT8OID,
-										  sizeof(float8), FLOAT8PASSBYVAL, 'd');
-				else
-				{
-					int			dims[2] = {nrows, ncols};
-					int			lbs[2] = {1, 1};
-
-					arr = construct_md_array(elems, NULL, 2, dims, lbs,
-											 FLOAT8OID, sizeof(float8),
-											 FLOAT8PASSBYVAL, 'd');
-				}
-				pfree(buf);
-				pfree(elems);
-				*d = PointerGetDatum(arr);
-				return true;
-			}
+			return pure_to_float8array(x, d);
 		case BYTEAOID:
 			return pure_to_bytea(x, d, overflow);
 	}
 	return false;
 }
 
-/* --- interpreter and function cache ------------------------------------ */
+/*
+ * Convert x for storage as type/typmod, applying what an assignment would:
+ * the length or scale limit, then a domain's constraints. A type outside the
+ * mapping table is accepted from a Pure string, read by its input function.
+ * what names the value in an error. extra and cxt are domain_check()'s cache.
+ */
+static Datum
+convert_for_storage(pure_expr *x, Oid type, int32 typmod, bool *isnull,
+					const char *lang, const char *what,
+					void **extra, MemoryContext cxt)
+{
+	Oid			base = getBaseTypeAndTypmod(type, &typmod);
+	Oid			func;
+	Datum		d = (Datum) 0;
+	const char *s;
+	bool		overflow = false;
+
+	if (!type_supported(base) && pure_is_string(x, &s))
+	{
+		Oid			input,
+					ioparam;
+
+		getTypeInputInfo(base, &input, &ioparam);
+		d = OidInputFunctionCall(input, pstrdup(from_utf8(s)), ioparam, typmod);
+		*isnull = false;
+	}
+	else if (!pure_to_datum(x, base, &d, isnull, &overflow))
+	{
+		char	   *shown = show(x);
+
+		if (overflow)
+			ereport(ERROR,
+					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+					 errmsg("%s: %s %s is out of range for %s",
+							lang, what, shown, format_type_be(type))));
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("%s: %s %s cannot be converted to %s",
+						lang, what, shown, format_type_be(type)),
+				 errhint("Check the argument types your rules expect; an "
+						 "unmatched application stays unevaluated in Pure.")));
+	}
+	else if (!*isnull && typmod >= 0 &&
+			 find_typmod_coercion_function(base, &func) == COERCION_PATH_FUNC)
+		d = OidFunctionCall3(func, d, Int32GetDatum(typmod), BoolGetDatum(false));
+
+	if (type != base)
+		domain_check(d, *isnull, type, extra, cxt);
+	return d;
+}
+
+/* --- interpreters ------------------------------------------------------ */
 
 /*
- * Return the backend's interpreter for the given language trust, creating it
- * on first use. The untrusted interpreter is unrestricted; the trusted one is
- * created with --safe, set up with the SPI bridge and the allowlisted modules
- * while still trusted, then armed so user code cannot escape the language.
+ * What pg_pure adds to Pure. sql::null and sql::error are declared as symbols,
+ * or they would be variables in patterns. The __pg_pure_ functions serve
+ * call_trigger(): they turn (key, value) lists into records and list the
+ * columns whose value the body changed.
  */
-static pure_interp *
+static const char sql_prelude[] =
+"namespace sql;\n"
+"nonfix null;\n"
+"public error query exec notice warning;\n"
+"extern expr* pg_pure_spi_query(expr*, expr*) = query_;\n"
+"extern expr* pg_pure_spi_exec(expr*, expr*) = exec_;\n"
+"extern expr* pg_pure_spi_stream_open(expr*, expr*) = stream_open_;\n"
+"extern expr* pg_pure_spi_stream_fetch(int) = stream_fetch_;\n"
+"extern expr* pg_pure_notice(expr*) = notice_;\n"
+"extern expr* pg_pure_warning(expr*) = warning_;\n"
+"query (q::string, ps::list) = query_ q (map force ps);\n"
+"query q::string = query_ q [];\n"
+"exec (q::string, ps::list) = exec_ q (map force ps);\n"
+"exec q::string = exec_ q [];\n"
+"notice m::string = notice_ m;\n"
+"warning m::string = warning_ m;\n"
+"stream (q::string, ps::list) = stream_go (stream_open_ q (map force ps));\n"
+"stream q::string = stream_go (stream_open_ q []);\n"
+"stream_go h = stream_rows (stream_fetch_ h) h;\n"
+"stream_rows [] h = [];\n"
+"stream_rows [r] h = r : stream_go h &;\n"
+"stream_rows (r:rs) h = r : stream_rows rs h &;\n"
+"namespace;\n"
+"__pg_pure_record sql::null = sql::null;\n"
+"__pg_pure_record xs = record {k=>v | (k,v) = xs};\n"
+"__pg_pure_changes sql::null _ = [];\n"
+"__pg_pure_changes new r = [k=>v | (k=>v) = list r; ~(member new k && new!k === v)] if recordp r;\n"
+"__pg_pure_changes _ _ = [] otherwise;\n"
+"__pg_pure_trigger f n o t = [r, __pg_pure_changes new r]\n"
+"  when new = __pg_pure_record n; r = f new (__pg_pure_record o) (__pg_pure_record t) end;\n";
+
+/*
+ * Load the modules pg_pure.using lists into the active interpreter. The
+ * trusted one is not armed yet, so a module may declare externs; it is then
+ * allowed by name, so that a body may say "using <module>;". Returns NULL, or
+ * what went wrong.
+ */
+static const char *
+load_modules(bool trusted)
+{
+	char	   *list = pstrdup(pg_pure_using ? pg_pure_using : "");
+
+	for (char *tok = strtok(list, " ,\t"); tok; tok = strtok(NULL, " ,\t"))
+	{
+		char	   *cmd = psprintf("using %s;", tok);
+		pure_expr  *x;
+
+		x = eval_pure(cmd);
+		if (!x && *lasterr())
+			return psprintf("cannot load module \"%s\": %s", tok, lasterr());
+		if (x)
+			pure_freenew(x);
+		if (trusted)
+			pure_safe_allow_using(tok);
+	}
+	return NULL;
+}
+
+/*
+ * Return the interpreter for the given trust, creating it on first use. The
+ * trusted one is armed last: from then on it refuses externs and the other
+ * ways out of the language.
+ */
+static Interp *
 ensure_interp(bool trusted)
 {
-	char	   *argv_u[] = {"pg_pure", NULL};
-	char	   *argv_s[] = {"pg_pure", "--safe", NULL};
-	pure_interp **slot = trusted ? &interp_trusted : &interp_untrusted;
+	static bool exit_registered = false;
+	char	   *argv[] = {"pg_pure", trusted ? "--safe" : NULL, NULL};
+	Interp	   *interp = &interps[trusted];
 	pure_interp *ip;
 	pure_expr  *x;
 	int32_t		two = 0;
 	const char *problem = NULL;
-	StringInfoData setup;
 
-	if (*slot)
-		return *slot;
-	ip = trusted ? pure_create_interp(2, argv_s) : pure_create_interp(1, argv_u);
+	/* A backend that inherited its interpreters needs the callback too. */
+	if (IsUnderPostmaster && !exit_registered)
+	{
+		on_proc_exit(pg_pure_exit, 0);
+		exit_registered = true;
+	}
+	if (interp->ip)
+		return interp;
+
+	ip = pure_create_interp(trusted ? 2 : 1, argv);
 	if (!ip)
 		ereport(ERROR,
 				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
 				 errmsg("pg_pure: cannot create the Pure interpreter")));
 	pure_switch_interp(ip);
 
-	/*
-	 * Declare the sql namespace (sql::null and sql::error must be constant
-	 * symbols, or they would be variables in patterns) and bind the SPI/notice
-	 * externs. In the trusted interpreter this must happen before arming,
-	 * because arming refuses all externs; these are pg_pure's own C functions
-	 * and are safe.
-	 */
-	initStringInfo(&setup);
-	appendStringInfoString(&setup,
-						   "namespace sql;\n"
-						   "nonfix null;\n"
-						   "public error query exec;\n"
-						   "extern expr* pg_pure_spi_query(char*) = query_;\n"
-						   "extern expr* pg_pure_spi_exec(char*) = exec_;\n"
-						   "extern expr* pg_pure_spi_query_p(char*, expr*) = query_p;\n"
-						   "extern expr* pg_pure_spi_exec_p(char*, expr*) = exec_p;\n"
-						   "query (q::string, ps::list) = query_p q ps;\n"
-						   "query q::string = query_ q;\n"
-						   "exec (q::string, ps::list) = exec_p q ps;\n"
-						   "exec q::string = exec_ q;\n"
-						   "extern expr* pg_pure_spi_stream_open(char*, expr*) = stream_open_;\n"
-						   "extern expr* pg_pure_spi_stream_fetch(int) = stream_fetch_;\n"
-						   "stream (q::string, ps::list) = stream_go (stream_open_ q ps);\n"
-						   "stream q::string = stream_go (stream_open_ q []);\n"
-						   "stream_go h = stream_rows (stream_fetch_ h) h;\n"
-						   "stream_rows [] h = [];\n"
-						   "stream_rows [r] h = r : stream_go h &;\n"
-						   "stream_rows (r:rs) h = r : stream_rows rs h &;\n"
-						   "extern void pg_pure_notice(char*) = notice;\n"
-						   "extern void pg_pure_warning(char*) = warning;\n"
-						   "namespace;\n"
-						   /* Trigger helpers and externs (top level). The externs
-							* build new/old/tg inside the body's evaluation frame,
-							* where building a list or record is legal; they take a
-							* dummy int because a nullary C extern is awkward in
-							* Pure. mkrec turns a (key, value) list into a record
-							* (sql::null passes through); tro packs a record result
-							* into a list of pairs the C side reads without a Pure
-							* call. */
-						   "extern expr* pg_pure_trig_new(int) = __pg_pure_tnew;\n"
-						   "extern expr* pg_pure_trig_old(int) = __pg_pure_told;\n"
-						   "extern expr* pg_pure_trig_tg(int) = __pg_pure_ttg;\n"
-						   "__pg_pure_mkrec sql::null = sql::null;\n"
-						   "__pg_pure_mkrec lst = record {k=>v | (k,v) = lst};\n"
-						   "__pg_pure_tro sql::null = sql::null;\n"
-						   "__pg_pure_tro v = list v if recordp v;\n"
-						   "__pg_pure_tro v = v otherwise;\n");
-	x = pure_eval(setup.data);
-	pfree(setup.data);
-	if (!x && *lasterr())
-		problem = pstrdup(lasterr());
-
-	/*
-	 * Load the configured modules. In the trusted interpreter, load each one
-	 * while still trusted and then allow it, so armed user code may say
-	 * "using <module>;" for a vetted module. A module that itself declares
-	 * externs (math declares log, pure_rational, ...) must be loaded here.
-	 */
-	if (!problem && pg_pure_using && *pg_pure_using)
-	{
-		char	   *list = pstrdup(pg_pure_using);
-		char	   *tok;
-
-		for (tok = strtok(list, " ,\t"); tok && !problem; tok = strtok(NULL, " ,\t"))
-		{
-			StringInfoData u;
-
-			initStringInfo(&u);
-			appendStringInfo(&u, "using %s;", tok);
-			clear_lasterr();
-			x = pure_eval(u.data);
-			pfree(u.data);
-			if (!x && *lasterr())
-			{
-				problem = psprintf("cannot load module \"%s\": %s", tok, lasterr());
-				break;
-			}
-			if (trusted)
-				pure_safe_allow_using(tok);
-		}
-		pfree(list);
-	}
-
+	x = eval_pure("1+1");
+	if (!x || !pure_is_int(x, &two) || two != 2)
+		problem = "the Pure prelude did not load; set PURELIB in the "
+			"server's environment to the directory holding prelude.pure";
+	if (x)
+		pure_freenew(x);
 	if (!problem)
 	{
-		clear_lasterr();
-		x = pure_eval("1+1");
-		if (!x || !pure_is_int(x, &two) || two != 2)
-			problem = "the Pure prelude did not load; set PURELIB in the "
-				"server's environment to the directory holding prelude.pure";
+		x = eval_pure(sql_prelude);
+		if (*lasterr())
+			problem = pstrdup(lasterr());
 		if (x)
 			pure_freenew(x);
 	}
+	if (!problem)
+		problem = load_modules(trusted);
 	if (problem)
 	{
 		pure_delete_interp(ip);
@@ -1732,816 +1623,756 @@ ensure_interp(bool trusted)
 				 errmsg("pg_pure: cannot set up the %s interpreter: %s",
 						trusted ? "trusted" : "untrusted", problem)));
 	}
-
-	/* Turn on sandbox enforcement last, after all trusted setup is done. */
 	if (trusted)
 		pure_safe_arm();
 
-	sym_sql_null = pure_sym("sql::null");
-	sym_sql_error = pure_sym("sql::error");
+	interp->sym_null = pure_sym("sql::null");
+	interp->sym_error = pure_sym("sql::error");
 	pure_set_interrupt_hook(interrupt_hook);
-	if (!IsUnderPostmaster)
-		return ip;				/* preloading: the postmaster keeps it for fork */
-	if (!interp_untrusted && !interp_trusted)
-		on_proc_exit(pg_pure_exit, 0);
-	*slot = ip;
-	return ip;
+	interp->ip = ip;
+	return interp;
 }
 
-static void
-set_stack_limit(void)
-{
-	char		here;
-
-	/* Give Pure half of what is left of max_stack_depth from this frame. */
-	pure_set_stack_limit(&here, (size_t) max_stack_depth * 1024L / 2);
-}
+/* --- function cache ---------------------------------------------------- */
 
 /*
- * Reject a function body that is not a single Pure expression. A body is
- * compiled as `__pg_pure_<oid> args = (body);`, so the only way a body can
- * introduce a top-level definition (leaking a global rule or binding that
- * another function in the same backend would see) is to first close the
- * wrapping parenthesis with an unmatched ')'. A single balanced expression
- * never drives the bracket depth below zero and ends at depth zero. Scan the
- * body counting () [] {} depth, skipping string literals and comments so a
- * ')' inside text or a comment does not count. Return NULL if it is a single
- * expression, else a short reason.
- *
- * This is a correctness boundary for the trusted language, not a nicety: it
- * is what keeps one trusted function's interpreter state private from the
- * next. (The same check applies to pg_pureu; there the trust domain is a
- * single superuser, but the guarantee is cheap and uniform.)
+ * Return NULL if body is one Pure expression as far as its brackets show, else
+ * what is wrong. A body is compiled as "name args = (body);", so to define
+ * anything at top level, where the next function would see it, it must first
+ * close that parenthesis. This follows libpure's lexer: a bracket in a string
+ * or a comment does not count, and neither may be left open. Pragma lines,
+ * inline code and lines with control characters are read by rules of their
+ * own, so they are refused. So is a comment right after an operator, where the
+ * lexer may take the slash as part of the operator.
  */
 static const char *
-body_escapes_expression(const char *body)
+check_body(const char *body)
 {
-	int			depth = 0;
 	const char *p = body;
+	char		prev = ' ';		/* what the next token directly follows */
+	int			depth = 0;
 
 	while (*p)
 	{
-		if (p[0] == '/' && p[1] == '/')
+		if (p[0] == '/' && (p[1] == '/' || p[1] == '*'))
 		{
-			while (*p && *p != '\n')
-				p++;
-			continue;
-		}
-		if (p[0] == '/' && p[1] == '*')
-		{
-			p += 2;
-			while (*p && !(p[0] == '*' && p[1] == '/'))
-				p++;
-			if (*p)
+			if (IS_HIGHBIT_SET(prev) ||
+				(prev > ' ' && !isalnum((unsigned char) prev) && !strchr("()[]{};,\"_", prev)))
+				return "the body has a comment right after an operator; put a space between them";
+			if (p[1] == '/')
+				p += strcspn(p, "\n");
+			else
+			{
+				p = strstr(p + 2, "*/");
+				if (!p)
+					return "the body leaves a comment open";
 				p += 2;
-			continue;
+			}
+			prev = ' ';
 		}
-		if (*p == '"')
+		else if (*p == '"')
 		{
+			for (p++; *p != '"'; p++)
+			{
+				if (*p == '\0' || *p == '\n')
+					return "the body leaves a string open";
+				if (*p == '\\' && p[1])
+					p++;
+			}
 			p++;
-			while (*p && *p != '"')
-				p += (*p == '\\' && p[1]) ? 2 : 1;
-			if (*p)
-				p++;
-			continue;
+			prev = '"';
 		}
-		if (*p == '(' || *p == '[' || *p == '{')
-			depth++;
-		else if (*p == ')' || *p == ']' || *p == '}')
+		else if (strncmp(p, "%<", 2) == 0)
+			return "the body contains inline code";
+		else if (strncmp(p, "#!", 2) == 0 && (p == body || p[-1] == '\n'))
+			return "the body contains a #! pragma";
+		else if (((unsigned char) *p < ' ' && !strchr("\t\n\r\f\v", *p)) || *p == 0x7f)
+			return "the body contains a control character";
+		else
 		{
-			if (--depth < 0)
+			if (*p == '(' || *p == '[' || *p == '{')
+				depth++;
+			else if ((*p == ')' || *p == ']' || *p == '}') && --depth < 0)
 				return "the body closes a bracket it did not open";
+			prev = *p++;
 		}
-		p++;
 	}
-	if (depth != 0)
-		return "the body leaves a bracket open";
-	return NULL;
+	return depth > 0 ? "the body leaves a bracket open" : NULL;
 }
 
-static CachedFunc *
-compile_function(const char *lang, pure_interp *ip, Oid fn_oid, bool istrigger)
+/*
+ * If source starts with a "using ...;" declaration, return the text after it,
+ * else NULL. Only names, commas and simple strings may appear before the
+ * semicolon: a comment there could hide where the declaration ends. Sets *bad
+ * if the declaration is not of that form.
+ */
+static char *
+skip_using(char *source, bool *bad)
 {
+	char	   *p = source + strspn(source, " \t\r\n");
+
+	*bad = false;
+	if (strncmp(p, "using", 5) != 0 || p[5] == '\0' || !strchr(" \t\r\n", p[5]))
+		return NULL;
+	*bad = true;
+	for (p += 5; *p != ';'; p++)
+	{
+		if (*p == '"')
+		{
+			p = strpbrk(p + 1, "\"\\\n");
+			if (!p || *p != '"')
+				return NULL;
+		}
+		else if (*p == '\0' ||
+				 (!isalnum((unsigned char) *p) && !IS_HIGHBIT_SET(*p) &&
+				  !strchr("_:, \t\r\n", *p)))
+			return NULL;
+	}
+	*bad = false;
+	return p + 1;
+}
+
+/*
+ * Can s, in UTF-8, name a parameter? It becomes part of the Pure source, so it
+ * must be one identifier, and not one declared as an operator or a constant
+ * ("or", "true"), which would not be a variable there.
+ */
+static bool
+is_parameter_name(const char *s)
+{
+	int32_t		sym;
+	pure_expr  *x;
+	bool		ok;
+
+	if (isdigit((unsigned char) *s) || *s == '\0')
+		return false;
+	for (const char *p = s; *p; p++)
+		if (!isalnum((unsigned char) *p) && *p != '_' && !IS_HIGHBIT_SET(*p))
+			return false;
+	sym = pure_getsym(s);
+	if (sym <= 0)
+		return true;
+	x = pure_const(sym);
+	ok = varp(x);
+	pure_freenew(x);
+	return ok;
+}
+
+/* Drop a Pure function's rules. Must not ereport. */
+static void
+undefine(const char *name)
+{
+	char		cmd[80];
+
+	snprintf(cmd, sizeof cmd, "clear %s\n", name);
+	free(pure_evalcmd(cmd));
+}
+
+/* Must not ereport: leave_call() uses it while handling an ERROR. */
+static void
+free_function(CachedFunc *cf)
+{
+	pure_interp *active = pure_current_interp();
+
+	for (CachedFunc **p = &func_cache; *p; p = &(*p)->next)
+		if (*p == cf)
+		{
+			*p = cf->next;
+			break;
+		}
+	pure_switch_interp(cf->ip);
+	pure_free(cf->fun);
+	undefine(cf->name);
+	pure_switch_interp(active);
+	MemoryContextDelete(cf->cxt);
+}
+
+/*
+ * Compile source as the Pure function name with the given parameters, in the
+ * active interpreter. what describes it in errors. The result is not in the
+ * cache yet.
+ */
+static CachedFunc *
+define_function(const char *lang, const char *what, const char *name,
+				const char *params, char *source)
+{
+	StringInfoData def;
+	MemoryContext cxt;
+	CachedFunc *cf;
+	pure_expr  *fun;
+	const char *bad;
+	bool		bad_using;
+	char	   *rest;
+
+	params = to_utf8(params);
+	source = to_utf8(source);
+
+	/* "using" declarations must stand at top level, before the definition. */
+	initStringInfo(&def);
+	while ((rest = skip_using(source, &bad_using)) != NULL)
+	{
+		appendBinaryStringInfo(&def, source, rest - source);
+		appendStringInfoChar(&def, '\n');
+		source = rest;
+	}
+	bad = bad_using ? "a using declaration may hold only module names" :
+		check_body(source);
+	if (bad)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("%s: %s must be a single expression", lang, what),
+				 errdetail("%s.", bad)));
+
+	/* The newline ends a // comment on the body's last line. */
+	appendStringInfo(&def, "%s %s = (%s\n);\n%s;", name, params, source, name);
+	fun = eval_pure(def.data);
+	if (!fun || *lasterr())
+	{
+		char	   *e = *lasterr() ? pstrdup(from_utf8(lasterr())) : "no value";
+
+		if (fun)
+			pure_freenew(fun);
+		undefine(name);
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("%s: cannot compile %s", lang, what),
+				 errdetail("%s", e)));
+	}
+	pfree(def.data);
+
+	cxt = AllocSetContextCreate(TopMemoryContext, "pg_pure function",
+								ALLOCSET_SMALL_SIZES);
+	cf = MemoryContextAllocZero(cxt, sizeof(CachedFunc));
+	cf->cxt = cxt;
+	strlcpy(cf->name, name, sizeof cf->name);
+	cf->ip = pure_current_interp();
+	cf->fun = pure_new(fun);
+	return cf;
+}
+
+/*
+ * Return the compiled form of a function in the active interpreter, compiling
+ * it if it is new or was replaced. A replaced version that is still running is
+ * freed when its last call ends.
+ */
+static CachedFunc *
+get_function(const char *lang, Oid fn_oid)
+{
+	pure_interp *ip = pure_current_interp();
 	HeapTuple	tup;
 	Form_pg_proc proc;
-	Datum		src;
-	char	   *body;
+	CachedFunc *cf;
+	CachedFunc *old;
 	char	  **argnames;
 	Oid		   *argtypes;
 	char	   *argmodes;
 	int			nargs;
-	StringInfoData def;
-	CachedFunc *cf;
-	pure_expr  *fun;
-	char		fname[64];
+	bool		is_trigger;
+	StringInfoData params;
+	char		name[64];
 
 	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn_oid));
 	if (!HeapTupleIsValid(tup))
 		elog(ERROR, "cache lookup failed for function %u", fn_oid);
 	proc = (Form_pg_proc) GETSTRUCT(tup);
 
-	for (cf = func_cache; cf; cf = cf->next)
-		if (cf->fn_oid == fn_oid && cf->ip == ip)
-		{
-			if (cf->fn_xmin == HeapTupleHeaderGetRawXmin(tup->t_data) &&
-				ItemPointerEquals(&cf->fn_tid, &tup->t_self))
-			{
-				ReleaseSysCache(tup);
-				return cf;
-			}
-			break;				/* stale: recompile below, reuse the entry */
-		}
-
-	nargs = get_func_arg_info(tup, &argtypes, &argnames, &argmodes);
-	if (argmodes)
-		for (int i = 0; i < nargs; i++)
-			if (argmodes[i] != PROARGMODE_IN)
-				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-								errmsg("%s functions support only IN arguments", lang)));
-	if (!istrigger && !type_supported(proc->prorettype))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("%s functions cannot return type %s",
-							   lang, format_type_be(proc->prorettype))));
-	/*
-	 * RETURNS SETOF <type> is supported for a supported element type; the
-	 * body yields a Pure list (or lazy stream) and each element is a row.
-	 * RETURNS TABLE(...) / SETOF <composite> (a RECORD result) is not yet
-	 * supported -- that needs multi-column tuple construction.
-	 */
-	if (proc->proretset &&
-		(proc->prorettype == RECORDOID || type_is_rowtype(proc->prorettype)))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("%s set-returning functions support only SETOF of a scalar or array type yet",
-							   lang),
-						errdetail("RETURNS TABLE(...) and SETOF composite are not yet supported.")));
-	for (int i = 0; !istrigger && i < nargs; i++)
-	{
-		if (!type_supported(argtypes[i]))
-			ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("%s functions cannot take type %s",
-								   lang, format_type_be(argtypes[i]))));
-		if (!argnames || !argnames[i] || !*argnames[i])
-			ereport(ERROR, (errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
-							errmsg("%s function arguments must be named", lang)));
-	}
-	src = SysCacheGetAttrNotNull(PROCOID, tup, Anum_pg_proc_prosrc);
-	body = TextDatumGetCString(src);
-
-	snprintf(fname, sizeof fname, "__pg_pure_%u", fn_oid);
-	initStringInfo(&def);
-
-	/*
-	 * Leading "using MODULE;" statements load modules into the interpreter,
-	 * so they must sit at top level, not inside the function body. Peel them
-	 * off the front of the body and emit them before the definition. The rest
-	 * of the body is one expression.
-	 */
-	while (1)
-	{
-		char	   *p = body;
-		char	   *semi;
-
-		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-			p++;
-		if (strncmp(p, "using", 5) != 0 ||
-			(p[5] != ' ' && p[5] != '\t' && p[5] != '\n'))
+	for (old = func_cache; old; old = old->next)
+		if (old->fn_oid == fn_oid && old->ip == ip && !old->stale)
 			break;
-		semi = strchr(p, ';');
-		if (!semi)
-			break;
-		appendBinaryStringInfo(&def, p, semi - p + 1);
-		appendStringInfoChar(&def, '\n');
-		body = semi + 1;
-	}
-
-	appendStringInfoString(&def, fname);
-	if (istrigger)
-		appendStringInfoString(&def, " ()");	/* a nullary closure; rows come via externs */
-	else
+	if (old && old->fn_xmin == HeapTupleHeaderGetRawXmin(tup->t_data) &&
+		ItemPointerEquals(&old->fn_tid, &tup->t_self))
 	{
-		for (int i = 0; i < nargs; i++)
-			appendStringInfo(&def, " %s", argnames[i]);
-		if (nargs == 0)
-			appendStringInfoString(&def, " ()");	/* a zero-arg call takes () */
-	}
-
-	/*
-	 * The body must be a single expression. Rejecting one that escapes its
-	 * parentheses is what stops a body from defining a top-level rule that a
-	 * later function in the same backend would inherit.
-	 */
-	{
-		const char *bad = body_escapes_expression(body);
-
-		if (bad)
-		{
-			pfree(def.data);
-			ReleaseSysCache(tup);
-			ereport(ERROR,
-					(errcode(ERRCODE_SYNTAX_ERROR),
-					 errmsg("%s function body must be a single expression", lang),
-					 errdetail("%s.", bad)));
-		}
-	}
-	/* Parenthesize the body so a stray ';' cannot define a global rule. */
-	if (istrigger)
-		/*
-		 * Canonicalize the raw row vectors into records (new/old, or
-		 * sql::null) and the tg vector into a record, bind them as the body's
-		 * new/old/tg, then pack a record result into a list of pairs for the C
-		 * side. All of this runs inside the body's Pure evaluation frame.
-		 */
-		appendStringInfo(&def,
-						 " = __pg_pure_tro ((%s) when new = __pg_pure_mkrec (__pg_pure_tnew 0); "
-						 "old = __pg_pure_mkrec (__pg_pure_told 0); tg = __pg_pure_mkrec (__pg_pure_ttg 0) end);\n%s;",
-						 body, fname);
-	else
-		appendStringInfo(&def, " = (%s);\n%s;", body, fname);
-
-	set_stack_limit();
-	pure_switch_interp(ip);
-	if (cf)
-	{
-		/* CREATE OR REPLACE: drop old rules, which Pure appends to otherwise. */
-		char		clr[80];
-		char	   *out;
-
-		snprintf(clr, sizeof clr, "clear %s\n", fname);
-		out = pure_evalcmd(clr);
-		free(out);
-	}
-	clear_lasterr();
-	fun = pure_eval(def.data);
-	if (!fun || *lasterr())
-	{
-		char	   *e = pstrdup(*lasterr() ? lasterr() : "no value");
-
-		if (fun)
-			pure_freenew(fun);
 		ReleaseSysCache(tup);
-		ereport(ERROR,
-				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("%s: cannot compile function \"%s\"", lang, NameStr(proc->proname)),
-				 errdetail("%s", e)));
+		return old;
 	}
 
-	if (!cf)
+	is_trigger = proc->prorettype == TRIGGEROID;
+	if (!is_trigger && proc->prorettype != VOIDOID && !type_supported(proc->prorettype))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s functions cannot return type %s",
+						lang, format_type_be(proc->prorettype)),
+				 proc->proretset ?
+				 errdetail("RETURNS TABLE(...) and SETOF composite are not yet supported.") : 0));
+
+	initStringInfo(&params);
+	nargs = get_func_arg_info(tup, &argtypes, &argnames, &argmodes);
+	for (int i = 0; i < nargs; i++)
 	{
-		cf = MemoryContextAllocZero(TopMemoryContext, sizeof(CachedFunc));
-		cf->next = func_cache;
-		func_cache = cf;
+		if (argmodes && argmodes[i] != PROARGMODE_IN)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("%s functions support only IN arguments", lang)));
+		if (!type_supported(argtypes[i]))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("%s functions cannot take type %s",
+							lang, format_type_be(argtypes[i]))));
+		if (!argnames || !argnames[i] || !*argnames[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
+					 errmsg("%s function arguments must be named", lang)));
+		if (!is_parameter_name(to_utf8(argnames[i])))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_FUNCTION_DEFINITION),
+					 errmsg("%s: argument name \"%s\" is not a Pure variable name",
+							lang, argnames[i])));
+		appendStringInfo(&params, "%s ", argnames[i]);
 	}
-	else if (cf->fun)
-		pure_free(cf->fun);
+	if (is_trigger)
+		appendStringInfoString(&params, "new old tg");
+	else if (nargs == 0)
+		appendStringInfoString(&params, "()");
+
+	snprintf(name, sizeof name, "__pg_pure_%u_" UINT64_FORMAT, fn_oid, ++last_function_id);
+	cf = define_function(lang, psprintf("function \"%s\"", NameStr(proc->proname)),
+						 name, params.data,
+						 TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tup,
+																	Anum_pg_proc_prosrc)));
 	cf->fn_oid = fn_oid;
-	cf->ip = ip;
 	cf->fn_xmin = HeapTupleHeaderGetRawXmin(tup->t_data);
 	cf->fn_tid = tup->t_self;
-	cf->fun = pure_new(fun);
-	cf->nargs = istrigger ? 3 : nargs;
-	if (!istrigger)
+	cf->nargs = nargs;
+	if (nargs > 0)
 		memcpy(cf->argtypes, argtypes, sizeof(Oid) * nargs);
 	cf->rettype = proc->prorettype;
-	cf->istrigger = istrigger;
 	cf->retset = proc->proretset;
-	/* Reset the domain-constraint cache: the return type may have changed. */
-	cf->domain_extra = NULL;
-	cf->domain_cxt = TopMemoryContext;
+	cf->next = func_cache;
+	func_cache = cf;
 	ReleaseSysCache(tup);
+
+	if (old)
+	{
+		old->stale = true;
+		if (old->use_count == 0)
+			free_function(old);
+	}
 	return cf;
+}
+
+/* --- triggers ---------------------------------------------------------- */
+
+static pure_expr *
+text_to_pure(const char *s)
+{
+	return pure_string_dup(to_utf8(s));
+}
+
+static pure_expr *
+field(const char *key, pure_expr *value)
+{
+	pure_expr  *kv[2] = {text_to_pure(key), value};
+
+	return pure_tuplev(2, kv);
+}
+
+/*
+ * The columns of a row as a Pure list of (name, value) pairs, or sql::null if
+ * there is no row. A type outside the mapping table appears in its text form.
+ * Stored generated columns are included only if the caller asks: in a BEFORE
+ * trigger the new row does not have them yet. Virtual ones never are.
+ */
+static pure_expr *
+row_fields(HeapTuple tuple, TupleDesc desc, bool generated)
+{
+	pure_expr **fields;
+	int			n = 0;
+
+	if (!tuple)
+		return pure_symbol(current.interp->sym_null);
+	fields = palloc(sizeof(pure_expr *) * (desc->natts + 1));
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Datum		d;
+		bool		isnull;
+
+		if (att->attisdropped ||
+			(att->attgenerated &&
+			 !(generated && att->attgenerated == ATTRIBUTE_GENERATED_STORED)))
+			continue;
+		d = heap_getattr(tuple, i + 1, desc, &isnull);
+		fields[n++] = field(NameStr(att->attname),
+							datum_to_pure(d, isnull, att->atttypid));
+	}
+	return pure_listv(n, fields);
+}
+
+/* The tg record's fields (DESIGN.md section 2.5). */
+static pure_expr *
+trigger_fields(TriggerData *td)
+{
+	Trigger    *trig = td->tg_trigger;
+	TriggerEvent ev = td->tg_event;
+	pure_expr **args = palloc(sizeof(pure_expr *) * (trig->tgnargs + 1));
+	pure_expr  *fields[7];
+
+	for (int i = 0; i < trig->tgnargs; i++)
+		args[i] = text_to_pure(trig->tgargs[i]);
+	fields[0] = field("name", text_to_pure(trig->tgname));
+	fields[1] = field("when", text_to_pure(TRIGGER_FIRED_BEFORE(ev) ? "BEFORE" :
+											  TRIGGER_FIRED_AFTER(ev) ? "AFTER" :
+											  "INSTEAD OF"));
+	fields[2] = field("level", text_to_pure(TRIGGER_FIRED_FOR_ROW(ev) ? "ROW" :
+											   "STATEMENT"));
+	fields[3] = field("op", text_to_pure(TRIGGER_FIRED_BY_INSERT(ev) ? "INSERT" :
+											TRIGGER_FIRED_BY_UPDATE(ev) ? "UPDATE" :
+											TRIGGER_FIRED_BY_DELETE(ev) ? "DELETE" :
+											"TRUNCATE"));
+	fields[4] = field("table_name",
+					  text_to_pure(RelationGetRelationName(td->tg_relation)));
+	fields[5] = field("table_schema",
+					  text_to_pure(get_namespace_name(RelationGetNamespace(td->tg_relation))));
+	fields[6] = field("args", pure_listv(trig->tgnargs, args));
+	return pure_listv(7, fields);
+}
+
+/*
+ * Apply the changes a trigger body made, a list of name=>value pairs, to the
+ * row. Columns the body left alone keep their stored value, so a column of any
+ * type survives a round trip through the body.
+ */
+static HeapTuple
+apply_changes(const char *lang, pure_expr *changes, TupleDesc desc, HeapTuple tuple)
+{
+	Datum	   *values = palloc0(sizeof(Datum) * desc->natts);
+	bool	   *nulls = palloc0(sizeof(bool) * desc->natts);
+	bool	   *replace = palloc0(sizeof(bool) * desc->natts);
+	int32_t		nil = pure_sym("[]");
+	int32_t		sym;
+	bool		changed = false;
+
+	while (!(pure_is_symbol(changes, &sym) && sym == nil))
+	{
+		pure_expr  *cons,
+				   *pair,
+				   *f,
+				   *arrow,
+				   *key,
+				   *value;
+		const char *name;
+		Form_pg_attribute att;
+		int			n;
+
+		if (!pure_is_app(changes, &f, &changes) || !pure_is_app(f, &cons, &pair) ||
+			!pure_is_app(pair, &f, &value) || !pure_is_app(f, &arrow, &key))
+			elog(ERROR, "malformed trigger result");
+		if (!pure_is_string(key, &name))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("%s: a trigger record must have strings as keys", lang)));
+		name = from_utf8(name);
+		n = SPI_fnumber(desc, name);
+		if (n == SPI_ERROR_NOATTRIBUTE)
+			ereport(ERROR,
+					(errcode(ERRCODE_UNDEFINED_COLUMN),
+					 errmsg("%s: the trigger record has no column \"%s\" in the row",
+							lang, name)));
+		if (n < 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("%s: cannot set system column \"%s\" from a trigger",
+							lang, name)));
+		att = TupleDescAttr(desc, n - 1);
+		if (att->attgenerated)
+			ereport(ERROR,
+					(errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED),
+					 errmsg("%s: cannot set generated column \"%s\" from a trigger",
+							lang, name)));
+		values[n - 1] = convert_for_storage(value, att->atttypid, att->atttypmod,
+											&nulls[n - 1], lang,
+											psprintf("column \"%s\" value", name),
+											NULL, CurrentMemoryContext);
+		replace[n - 1] = true;
+		changed = true;
+	}
+	return changed ? heap_modify_tuple(tuple, desc, values, nulls, replace) : tuple;
+}
+
+/*
+ * Run a trigger function. PostgreSQL uses the returned row only for a row
+ * trigger that is not AFTER: a null pointer skips the operation, and for
+ * DELETE any row lets it go ahead. The result is never an SQL NULL.
+ */
+static Datum
+call_trigger(const char *lang, CachedFunc *cf, TriggerData *td)
+{
+	TupleDesc	desc = RelationGetDescr(td->tg_relation);
+	TriggerEvent ev = td->tg_event;
+	bool		is_row = TRIGGER_FIRED_FOR_ROW(ev);
+	HeapTuple	newtup = NULL;
+	HeapTuple	oldtup = NULL;
+	pure_expr  *args[4];
+	pure_expr **parts = NULL;
+	pure_expr  *res,
+			   *ret,
+			   *changes;
+	size_t		n;
+
+	/* For UPDATE, tg_trigtuple is the old row; for INSERT it is the new. */
+	if (is_row && TRIGGER_FIRED_BY_UPDATE(ev))
+		newtup = td->tg_newtuple;
+	else if (is_row && TRIGGER_FIRED_BY_INSERT(ev))
+		newtup = td->tg_trigtuple;
+	if (is_row && !TRIGGER_FIRED_BY_INSERT(ev))
+		oldtup = td->tg_trigtuple;
+
+	args[0] = cf->fun;
+	args[1] = row_fields(newtup, desc, !TRIGGER_FIRED_BEFORE(ev));
+	args[2] = row_fields(oldtup, desc, true);
+	args[3] = trigger_fields(td);
+	connect_spi();
+	SPI_register_trigger_data(td);
+	res = run_body(lang, "uncaught exception",
+				   pure_symbol(pure_sym("__pg_pure_trigger")), 4, args);
+	current.result = pure_new(res);
+	disconnect_spi();
+
+	/* The wrapper returns [what the body returned, changed columns]. */
+	if (!pure_is_listv(res, &n, &parts) || n != 2)
+		elog(ERROR, "malformed trigger result");
+	ret = parts[0];
+	changes = parts[1];
+	free(parts);
+
+	if (!is_row || TRIGGER_FIRED_AFTER(ev) || is_sql_null(ret))
+		return PointerGetDatum(NULL);
+	if (!record_check(ret))
+		ereport(ERROR,
+				(errcode(ERRCODE_E_R_I_E_TRIGGER_PROTOCOL_VIOLATED),
+				 errmsg("%s: a row trigger must return a record or sql::null", lang)));
+	if (!newtup)
+		return PointerGetDatum(oldtup);
+	return PointerGetDatum(apply_changes(lang, changes, desc, newtup));
 }
 
 /* --- entry points ------------------------------------------------------ */
 
 /*
- * A set-returning pg_pure function: the body yields a Pure list (or a lazy
- * stream), and each element becomes one row of a single-column result. The
- * rows are collected into a tuplestore (materialize mode). The list spine is
- * walked one cons cell at a time with pure_force, so a lazy stream is
- * realized incrementally and a CHECK_FOR_INTERRUPTS() between rows bounds an
- * over-long or infinite stream by cancel / statement_timeout. res is consumed
- * (freed) here.
+ * Materialize mode collects every row before a LIMIT applies, so an unbounded
+ * stream must fail at some point instead of filling the disk.
  */
-static Datum
-return_set(const char *lang, FunctionCallInfo fcinfo, CachedFunc *cf,
-		   pure_expr *res)
-{
-	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	TupleDesc	tupdesc;
-	Tuplestorestate *tupstore;
-	MemoryContext per_query;
-	MemoryContext oldcxt;
-	int32_t		nil = pure_sym("[]");
-	pure_expr  *cur;
-	uint64		nrows = 0;
-
-	/*
-	 * Materialize mode collects every row before the executor applies any
-	 * LIMIT, so it cannot stop an unbounded stream early. Cap the row count
-	 * so a body that yields an infinite stream fails with a clear error
-	 * instead of filling memory forever; a CHECK_FOR_INTERRUPTS() per row
-	 * also lets cancel / statement_timeout stop it. A caller that wants only
-	 * the first rows of a lazy stream should take them in Pure (take n ...).
-	 */
 #define PG_PURE_MAX_SET_ROWS	UINT64CONST(100000000)
 
-	if (!rsinfo || !IsA(rsinfo, ReturnSetInfo) ||
-		!(rsinfo->allowedModes & SFRM_Materialize))
+/*
+ * Collect current.result, a Pure list or lazy stream, as the rows of a
+ * set-returning function. The list is walked one cell at a time and each cell
+ * is dropped once stored, so a stream is never held in memory as a whole.
+ */
+static void
+return_set(const char *lang, FunctionCallInfo fcinfo, CachedFunc *cf)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	MemoryContext oldcxt = CurrentMemoryContext;
+	MemoryContext rowcxt;
+	TupleDesc	desc;
+	Tuplestorestate *store;
+	int32_t		nil = pure_sym("[]");
+	int32_t		cons = pure_sym(":");
+	pure_expr  *force = pure_new(pure_symbol(pure_sym("force")));
+
+	MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	desc = CreateTemplateTupleDesc(1);
+	TupleDescInitEntry(desc, 1, "value", cf->rettype, -1, 0);
+#if PG_VERSION_NUM >= 190000
+	TupleDescFinalize(desc);
+#endif
+	store = tuplestore_begin_heap(true, false, work_mem);
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = store;
+	rsinfo->setDesc = desc;
+
+	rowcxt = AllocSetContextCreate(oldcxt, "pg_pure row", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(rowcxt);
+	for (uint64 nrows = 0;; nrows++)
 	{
-		pure_freenew(res);
+		pure_expr  *cell;
+		pure_expr  *f,
+				   *op,
+				   *head,
+				   *tail;
+		int32_t		sym;
+		Datum		value;
+		bool		isnull;
+
+		/* Forcing a lazy tail overwrites it with its value. */
+		(void) run_body(lang, "uncaught exception", force, 1, &current.result);
+		cell = current.result;
+		CHECK_FOR_INTERRUPTS();
+		if (pure_is_symbol(cell, &sym) && sym == nil)
+			break;
+		if (nrows >= PG_PURE_MAX_SET_ROWS)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("%s set-returning function produced more than " UINT64_FORMAT " rows",
+							lang, PG_PURE_MAX_SET_ROWS),
+					 errhint("A lazy or infinite Pure stream must be bounded in the body, e.g. take n stream.")));
+		if (!pure_is_app(cell, &f, &tail) || !pure_is_app(f, &op, &head) ||
+			!pure_is_symbol(op, &sym) || sym != cons)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("%s set-returning function must yield a list, got %s",
+							lang, show(cell))));
+		value = convert_for_storage(head, cf->rettype, -1, &isnull, lang,
+									"row value", &cf->domain_extra, cf->cxt);
+		tuplestore_putvalues(store, desc, &value, &isnull);
+
+		current.result = pure_new(tail);
+		pure_free(cell);
+		MemoryContextReset(rowcxt);
+	}
+	pure_free(force);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(rowcxt);
+}
+
+static Datum
+call_function(const char *lang, FunctionCallInfo fcinfo)
+{
+	CachedFunc *cf = get_function(lang, fcinfo->flinfo->fn_oid);
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	pure_expr  *args[FUNC_MAX_ARGS];
+	pure_expr  *res;
+
+	cf->use_count++;
+	current.func = cf;
+	if (CALLED_AS_TRIGGER(fcinfo))
+		return call_trigger(lang, cf, (TriggerData *) fcinfo->context);
+	if (cf->rettype == TRIGGEROID)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("trigger functions can only be called as triggers")));
+	if (cf->retset && (!rsinfo || !IsA(rsinfo, ReturnSetInfo) ||
+					   !(rsinfo->allowedModes & SFRM_Materialize)))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("%s set-returning function called in a context that cannot accept a set",
 						lang)));
-	}
-
-	/* One result column, of the SETOF element type. */
-	per_query = rsinfo->econtext->ecxt_per_query_memory;
-	oldcxt = MemoryContextSwitchTo(per_query);
-	tupdesc = CreateTemplateTupleDesc(1);
-	TupleDescInitEntry(tupdesc, 1, "value", cf->rettype, -1, 0);
-	tupstore = tuplestore_begin_heap(true, false, work_mem);
-	rsinfo->returnMode = SFRM_Materialize;
-	rsinfo->setResult = tupstore;
-	rsinfo->setDesc = tupdesc;
-	MemoryContextSwitchTo(oldcxt);
-
-	/*
-	 * Walk the list. A Pure list is either [] (the nil symbol) or an
-	 * application (:) head tail. pure_force realizes a thunk tail of a lazy
-	 * stream. Each head is converted with pure_to_datum, like a scalar
-	 * result, so the same range checks and type rules apply.
-	 */
-	cur = pure_force(res);
-	for (;;)
-	{
-		pure_expr  *f1,
-				   *head,
-				   *consf,
-				   *tail;
-		int32_t		sym;
-		Datum		d;
-		bool		isnull,
-					overflow;
-
-		CHECK_FOR_INTERRUPTS();
-
-		if (pure_is_symbol(cur, &sym) && sym == nil)
-			break;				/* end of list */
-
-		if (nrows >= PG_PURE_MAX_SET_ROWS)
-		{
-			pure_freenew(res);
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("%s set-returning function produced more than %llu rows",
-							lang, (unsigned long long) PG_PURE_MAX_SET_ROWS),
-					 errhint("A lazy or infinite Pure stream must be bounded in the body, e.g. take n stream.")));
-		}
-
-		/* Expect (:) head tail: peel two applications. */
-		if (!pure_is_app(cur, &f1, &tail) ||
-			!pure_is_app(f1, &consf, &head))
-		{
-			char	   *s = str(cur);
-			char	   *msg = pstrdup(s ? s : "?");
-
-			free(s);
-			pure_freenew(res);
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("%s set-returning function must yield a list, got %s",
-							lang, msg)));
-		}
-
-		if (!pure_to_datum(head, cf->rettype, &d, &isnull, &overflow))
-		{
-			char	   *s = str(head);
-			char	   *msg = pstrdup(s ? s : "?");
-
-			free(s);
-			pure_freenew(res);
-			ereport(ERROR,
-					(errcode(overflow ? ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE
-							 : ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("%s: row value %s cannot be converted to %s",
-							lang, msg, format_type_be(cf->rettype))));
-		}
-
-		oldcxt = MemoryContextSwitchTo(per_query);
-		{
-			Datum		vals[1];
-			bool		nulls[1];
-
-			vals[0] = d;
-			nulls[0] = isnull;
-			tuplestore_putvalues(tupstore, tupdesc, vals, nulls);
-		}
-		MemoryContextSwitchTo(oldcxt);
-		nrows++;
-
-		cur = pure_force(tail);
-	}
-
-	pure_freenew(res);
-	fcinfo->isnull = true;
-	return (Datum) 0;
-}
-
-/*
- * Build the tg record describing the firing trigger: name, when, level, op,
- * table_name, table_schema, and args (a list of the trigger's static text
- * arguments). The field names match DESIGN section 2.5.
- */
-static pure_expr *
-trigger_info_record(TriggerData *td)
-{
-	Trigger    *tg = td->tg_trigger;
-	pure_expr  *pairs[7];
-	pure_expr  *argl;
-	pure_expr  *vec;
-	const char *when,
-			   *level,
-			   *op;
-
-	if (TRIGGER_FIRED_BEFORE(td->tg_event))
-		when = "BEFORE";
-	else if (TRIGGER_FIRED_AFTER(td->tg_event))
-		when = "AFTER";
-	else
-		when = "INSTEAD OF";
-	level = TRIGGER_FIRED_FOR_ROW(td->tg_event) ? "ROW" : "STATEMENT";
-	if (TRIGGER_FIRED_BY_INSERT(td->tg_event))
-		op = "INSERT";
-	else if (TRIGGER_FIRED_BY_UPDATE(td->tg_event))
-		op = "UPDATE";
-	else if (TRIGGER_FIRED_BY_DELETE(td->tg_event))
-		op = "DELETE";
-	else
-		op = "TRUNCATE";
-
-	/* args: a Pure list of the trigger's static text arguments. */
-	{
-		pure_expr **av = palloc(sizeof(pure_expr *) * (tg->tgnargs ? tg->tgnargs : 1));
-
-		for (int i = 0; i < tg->tgnargs; i++)
-			av[i] = pure_cstring_dup(tg->tgargs[i]);
-		argl = pure_listv(tg->tgnargs, av);
-		pfree(av);
-	}
-	/* Each field is a (key, value) 2-tuple; the wrapper records them. */
-#define TG_PAIR(i, k, v) \
-	do { \
-		pure_expr *kv[2]; \
-		kv[0] = pure_cstring_dup(k); \
-		kv[1] = (v); \
-		pairs[i] = pure_tuplev(2, kv); \
-	} while (0)
-	TG_PAIR(0, "name", pure_cstring_dup(tg->tgname));
-	TG_PAIR(1, "when", pure_cstring_dup(when));
-	TG_PAIR(2, "level", pure_cstring_dup(level));
-	TG_PAIR(3, "op", pure_cstring_dup(op));
-	TG_PAIR(4, "table_name",
-			pure_cstring_dup(RelationGetRelationName(td->tg_relation)));
-	TG_PAIR(5, "table_schema",
-			pure_cstring_dup(get_namespace_name(RelationGetNamespace(td->tg_relation))));
-	TG_PAIR(6, "args", argl);
-#undef TG_PAIR
-
-	vec = pure_listv(7, pairs);
-	if (vec == NULL)
-		throw_sql_error("XX000", "pg_pure: could not build the trigger record");
-	return vec;
-}
-
-/*
- * Run a trigger function. The body sees new, old and tg (see DESIGN 2.5):
- * new/old are the row records or sql::null, tg describes the event. For a
- * BEFORE-row trigger the return value becomes the stored row: a record (built
- * from the original row plus the record's overrides), or sql::null to skip the
- * operation. AFTER and statement triggers ignore the return. The returned
- * tuple is built after SPI_finish, in the upper memory context, so it survives
- * for the executor to store.
- */
-static Datum
-call_trigger(const char *lang, bool trusted, FunctionCallInfo fcinfo)
-{
-	TriggerData *td = (TriggerData *) fcinfo->context;
-	TupleDesc	tupdesc = td->tg_relation->rd_att;
-	bool		is_row = TRIGGER_FIRED_FOR_ROW(td->tg_event);
-	bool		is_before = TRIGGER_FIRED_BEFORE(td->tg_event);
-	TriggerData *saved_td = current_trigdata;
-	pure_interp *ip;
-	CachedFunc *cf;
-	pure_expr  *args[1];
-	pure_expr  *res,
-			   *exc = NULL;
-	HeapTuple	newtup = NULL;
-	int			rc;
-	int32_t		sym;
-	bool		ret_isnull;
-	HeapTuple	result;
-
-	/* The row a BEFORE-row override is applied to (the op's new row). */
-	if (is_row)
-	{
-		if (TRIGGER_FIRED_BY_INSERT(td->tg_event))
-			newtup = td->tg_trigtuple;
-		else if (TRIGGER_FIRED_BY_UPDATE(td->tg_event))
-			newtup = td->tg_newtuple;
-	}
-
-	ip = ensure_interp(trusted);
-	pure_switch_interp(ip);
-	cf = compile_function(lang, ip, fcinfo->flinfo->fn_oid, true);
-
-	if ((rc = SPI_connect()) != SPI_OK_CONNECT)
-		elog(ERROR, "SPI_connect failed: %s", SPI_result_code_string(rc));
-	SPI_register_trigger_data(td);
-	spi_call_begin();
-	set_stack_limit();
-	pending_pg_error = NULL;
-
-	/*
-	 * Publish this trigger's data for the pg_pure_trig_* externs, which the
-	 * wrapper calls (inside the evaluation frame below) to build new/old/tg.
-	 * The closure takes () as its single argument. Restore current_trigdata
-	 * even if an extern raises a PG error that longjmps out of the call.
-	 */
-	current_trigdata = td;
-	args[0] = pure_tuplel(0);
-	PG_TRY();
-	{
-		res = pure_appxv(cf->fun, 1, args, &exc);
-	}
-	PG_FINALLY();
-	{
-		current_trigdata = saved_td;
-	}
-	PG_END_TRY();
-	if (!res)
-	{
-		spi_call_end();
-		SPI_finish();
-		report_pure_failure(lang, "uncaught exception", exc);
-	}
-
-	/*
-	 * AFTER and statement triggers ignore the return value. Return a NULL
-	 * tuple pointer (not an SQL NULL): the executor reads the Datum as a
-	 * HeapTuple*, and isnull must stay false or it raises "returned null
-	 * value". A NULL pointer means "proceed with the row unchanged".
-	 */
-	if (!is_row || !is_before)
-	{
-		pure_freenew(res);
-		spi_call_end();
-		SPI_finish();
-		fcinfo->isnull = false;
-		return PointerGetDatum(NULL);
-	}
-
-	/* A BEFORE-row trigger: sql::null means skip the operation (NULL tuple). */
-	ret_isnull = pure_is_symbol(res, &sym) && sym == sym_sql_null;
-	if (ret_isnull)
-	{
-		pure_freenew(res);
-		spi_call_end();
-		SPI_finish();
-		fcinfo->isnull = false;
-		return PointerGetDatum(NULL);
-	}
-
-	/*
-	 * Build the stored row after SPI_finish, in the upper memory context, so
-	 * it outlives SPI's context. The override is applied to the row the op
-	 * started with (the new row for INSERT/UPDATE). pure_record_to_tuple
-	 * errors cleanly if the body returned neither a record nor sql::null.
-	 */
-	spi_call_end();
-	SPI_finish();
-	result = pure_record_to_tuple(res, tupdesc, newtup);
-	pure_freenew(res);
-	fcinfo->isnull = false;
-	return PointerGetDatum(result);
-}
-
-static Datum
-call_function(const char *lang, bool trusted, FunctionCallInfo fcinfo)
-{
-	pure_interp *ip;
-	CachedFunc *cf;
-	pure_expr  *args[FUNC_MAX_ARGS];
-	pure_expr  *res,
-			   *exc = NULL;
-	Datum		d = (Datum) 0;
-	bool		isnull,
-				overflow;
-	int			rc;
-
-	if (CALLED_AS_TRIGGER(fcinfo))
-		return call_trigger(lang, trusted, fcinfo);
-	if (CALLED_AS_EVENT_TRIGGER(fcinfo))
-		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("%s does not support event triggers yet", lang)));
-	ip = ensure_interp(trusted);
-	pure_switch_interp(ip);
-	cf = compile_function(lang, ip, fcinfo->flinfo->fn_oid, false);
 
 	/* Convert arguments outside of any Pure call: they may ereport. */
 	for (int i = 0; i < cf->nargs; i++)
-		args[i] = datum_to_pure(fcinfo->args[i].value, fcinfo->args[i].isnull, cf->argtypes[i]);
+		args[i] = datum_to_pure(fcinfo->args[i].value, fcinfo->args[i].isnull,
+								cf->argtypes[i]);
 	if (cf->nargs == 0)
 		args[0] = pure_tuplel(0);
 
-	if ((rc = SPI_connect()) != SPI_OK_CONNECT)
-		elog(ERROR, "SPI_connect failed: %s", SPI_result_code_string(rc));
-	spi_call_begin();
-	set_stack_limit();
-	pending_pg_error = NULL;
-	res = pure_appxv(cf->fun, cf->nargs ? cf->nargs : 1, args, &exc);
-	if (!res)
-	{
-		spi_call_end();
-		SPI_finish();
-		report_pure_failure(lang, "uncaught exception", exc);
-	}
+	connect_spi();
+	res = run_body(lang, "uncaught exception", cf->fun, Max(cf->nargs, 1), args);
+	current.result = pure_new(res);
 	if (cf->retset)
-	{
-		/* Collect the list into a tuplestore, then disconnect SPI. */
-		Datum		set = return_set(lang, fcinfo, cf, res);
+		return_set(lang, fcinfo, cf);
+	disconnect_spi();
 
-		spi_call_end();
-		SPI_finish();
-		return set;
-	}
-	if (!pure_to_datum(res, cf->rettype, &d, &isnull, &overflow))
+	if (cf->retset || cf->rettype == VOIDOID)
 	{
-		/*
-		 * str() returns a malloc'd C string (libpure's own heap), so it
-		 * survives SPI_finish; capture it, disconnect SPI, then copy it into
-		 * the restored caller context for the message.  pstrdup'ing before
-		 * SPI_finish would allocate in the context SPI_connect made current,
-		 * which SPI_finish destroys -- a use-after-free a cassert build shows
-		 * as a blank value in the error message.
-		 */
-		char	   *s = str(res);
-		char	   *msg;
-
-		pure_freenew(res);
-		spi_call_end();
-		SPI_finish();
-		msg = pstrdup(s ? s : "?");
-		free(s);
-		if (overflow)
-			ereport(ERROR,
-					(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-					 errmsg("%s: result %s is out of range for %s",
-							lang, msg, format_type_be(cf->rettype))));
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("%s: result %s cannot be converted to %s",
-						lang, msg, format_type_be(cf->rettype)),
-				 errhint("Check the argument types your rules expect; an "
-						 "unmatched application stays unevaluated in Pure.")));
+		fcinfo->isnull = cf->retset;
+		return (Datum) 0;
 	}
-	pure_freenew(res);
-	/* If the declared return type is a domain, enforce its constraints. */
-	if (cf->rettype != getBaseType(cf->rettype))
-		domain_check(d, isnull, cf->rettype, &cf->domain_extra, cf->domain_cxt);
-	/* Copy a by-reference result out of SPI's memory before SPI_finish. */
-	if (!isnull && !get_typbyval(cf->rettype))
-		d = SPI_datumTransfer(d, false, get_typlen(cf->rettype));
-	spi_call_end();
-	SPI_finish();
-	fcinfo->isnull = isnull;
-	return d;
+	/* SPI is closed, so the result lands in the caller's memory context. */
+	return convert_for_storage(current.result, cf->rettype, -1, &fcinfo->isnull,
+							   lang, "result", &cf->domain_extra, cf->cxt);
 }
 
-static void
-validate_function(const char *lang, bool trusted, Oid fn_oid, FunctionCallInfo fcinfo)
+/* A DO block is a function that leave_call() drops after its only call. */
+static Datum
+call_inline(const char *lang, FunctionCallInfo fcinfo)
 {
-	pure_interp *ip;
-	HeapTuple	tup;
-	bool		istrigger;
+	InlineCodeBlock *block = (InlineCodeBlock *) PG_GETARG_POINTER(0);
+	CachedFunc *cf;
+	pure_expr  *arg,
+			   *res;
+	char		name[64];
 
-	if (!CheckFunctionValidatorAccess(fcinfo->flinfo->fn_oid, fn_oid))
-		return;
-	if (!check_function_bodies)
-		return;
-	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn_oid));
-	if (!HeapTupleIsValid(tup))
-		elog(ERROR, "cache lookup failed for function %u", fn_oid);
-	istrigger = ((Form_pg_proc) GETSTRUCT(tup))->prorettype == TRIGGEROID;
-	ReleaseSysCache(tup);
-	ip = ensure_interp(trusted);
-	pure_switch_interp(ip);
-	(void) compile_function(lang, ip, fn_oid, istrigger);
+	snprintf(name, sizeof name, "__pg_pure_do_" UINT64_FORMAT, ++last_function_id);
+	cf = define_function(lang, "DO block", name, "()", pstrdup(block->source_text));
+	cf->stale = true;
+	cf->use_count = 1;
+	current.func = cf;
+
+	arg = pure_tuplel(0);
+	connect_spi();
+	res = run_body(lang, "uncaught exception in DO block", cf->fun, 1, &arg);
+	current.result = pure_new(res);
+	disconnect_spi();
+	PG_RETURN_VOID();
+}
+
+static Datum
+call_validator(const char *lang, FunctionCallInfo fcinfo)
+{
+	(void) get_function(lang, PG_GETARG_OID(0));
+	PG_RETURN_VOID();
+}
+
+/*
+ * Run a handler with the interpreter for the given trust active, and put the
+ * state of the surrounding call back afterwards, whichever way it ends.
+ */
+static Datum
+run_call(Datum (*handler) (const char *lang, FunctionCallInfo fcinfo),
+		 const char *lang, bool trusted, FunctionCallInfo fcinfo)
+{
+	CallState	save;
+	volatile Datum result = (Datum) 0;
+
+	enter_call(&save);
+	PG_TRY();
+	{
+		current.interp = ensure_interp(trusted);
+		pure_switch_interp(current.interp->ip);
+		result = handler(lang, fcinfo);
+	}
+	PG_FINALLY();
+	{
+		leave_call(&save);
+	}
+	PG_END_TRY();
+	return result;
+}
+
+static Datum
+run_validator(const char *lang, bool trusted, FunctionCallInfo fcinfo)
+{
+	if (!CheckFunctionValidatorAccess(fcinfo->flinfo->fn_oid, PG_GETARG_OID(0)) ||
+		!check_function_bodies)
+		PG_RETURN_VOID();
+	return run_call(call_validator, lang, trusted, fcinfo);
 }
 
 Datum
 pg_pure_call_handler(PG_FUNCTION_ARGS)
 {
-	return call_function("pg_pure", true, fcinfo);
+	return run_call(call_function, "pg_pure", true, fcinfo);
 }
 
 Datum
 pg_pure_inline_handler(PG_FUNCTION_ARGS)
 {
-	return inline_block("pg_pure", true, fcinfo);
+	return run_call(call_inline, "pg_pure", true, fcinfo);
 }
 
 Datum
 pg_pure_validator(PG_FUNCTION_ARGS)
 {
-	validate_function("pg_pure", true, PG_GETARG_OID(0), fcinfo);
-	PG_RETURN_VOID();
+	return run_validator("pg_pure", true, fcinfo);
 }
 
 Datum
 pg_pureu_call_handler(PG_FUNCTION_ARGS)
 {
-	return call_function("pg_pureu", false, fcinfo);
-}
-
-static Datum
-inline_block(const char *lang, bool trusted, FunctionCallInfo fcinfo)
-{
-	InlineCodeBlock *codeblock = (InlineCodeBlock *) DatumGetPointer(PG_GETARG_DATUM(0));
-	pure_interp *ip;
-	pure_expr  *res,
-			   *exc = NULL;
-	StringInfoData def;
-	char	   *out;
-	int			rc;
-
-	ip = ensure_interp(trusted);
-	pure_switch_interp(ip);
-	set_stack_limit();
-	/* The block, like a function body, must be a single expression. */
-	{
-		const char *bad = body_escapes_expression(codeblock->source_text);
-
-		if (bad)
-			ereport(ERROR,
-					(errcode(ERRCODE_SYNTAX_ERROR),
-					 errmsg("%s DO block must be a single expression", lang),
-					 errdetail("%s.", bad)));
-	}
-	/* Compile the block as a temporary niladic function, call, then clear. */
-	initStringInfo(&def);
-	appendStringInfo(&def, "__pg_pure_do () = (%s);\n", codeblock->source_text);
-	clear_lasterr();
-	res = pure_eval(def.data);
-	if (res)
-		pure_freenew(res);
-	if (*lasterr())
-	{
-		char	   *e = pstrdup(lasterr());
-
-		pfree(def.data);
-		ereport(ERROR,
-				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("%s: cannot compile DO block", lang),
-				 errdetail("%s", e)));
-	}
-	pfree(def.data);
-
-	if ((rc = SPI_connect()) != SPI_OK_CONNECT)
-		elog(ERROR, "SPI_connect failed: %s", SPI_result_code_string(rc));
-	spi_call_begin();
-	pending_pg_error = NULL;
-	{
-		pure_expr  *f = pure_symbol(pure_sym("__pg_pure_do"));
-		pure_expr  *arg = pure_tuplel(0);
-
-		res = pure_appxv(f, 1, &arg, &exc);
-	}
-	out = pure_evalcmd("clear __pg_pure_do\n");
-	free(out);
-	if (!res)
-	{
-		spi_call_end();
-		SPI_finish();
-		report_pure_failure(lang, "uncaught exception in DO block", exc);
-	}
-	pure_freenew(res);
-	spi_call_end();
-	SPI_finish();
-	PG_RETURN_VOID();
+	return run_call(call_function, "pg_pureu", false, fcinfo);
 }
 
 Datum
 pg_pureu_inline_handler(PG_FUNCTION_ARGS)
 {
-	return inline_block("pg_pureu", false, fcinfo);
+	return run_call(call_inline, "pg_pureu", false, fcinfo);
 }
 
 Datum
 pg_pureu_validator(PG_FUNCTION_ARGS)
 {
-	validate_function("pg_pureu", false, PG_GETARG_OID(0), fcinfo);
-	PG_RETURN_VOID();
+	return run_validator("pg_pureu", false, fcinfo);
 }
 
 void
@@ -2564,24 +2395,40 @@ _PG_init(void)
 	MarkGUCPrefixReserved("pg_pure");
 
 	/*
-	 * When preloaded, build and warm both interpreters in the postmaster so
-	 * every backend inherits them through fork. The first warm call pays the
-	 * one-time LLVM codegen cost once, not per backend. DESIGN.md section 3.
+	 * When preloaded, create both interpreters in the postmaster and run a
+	 * function in each, so that backends inherit them, with the prelude code
+	 * already compiled, through fork. DESIGN.md section 3.
 	 */
 	if (process_shared_preload_libraries_in_progress)
 	{
-		for (int t = 0; t < 2; t++)
-		{
-			pure_interp *ip = ensure_interp(t == 1);
-			pure_expr  *w;
-			char	   *out;
+		MemoryContext oldcxt = CurrentMemoryContext;
 
-			pure_switch_interp(ip);
-			w = pure_eval("__pg_pure_warm x y = (x*y+1); __pg_pure_warm 6 7;");
-			if (w)
-				pure_freenew(w);
-			out = pure_evalcmd("clear __pg_pure_warm\n");
-			free(out);
+		PG_TRY();
+		{
+			for (int t = 0; t < 2; t++)
+			{
+				pure_expr  *w;
+
+				pure_switch_interp(ensure_interp(t == 1)->ip);
+				w = eval_pure("__pg_pure_warm x y = (x*y+1); __pg_pure_warm 6 7;");
+				if (w)
+					pure_freenew(w);
+				undefine("__pg_pure_warm");
+			}
 		}
+		PG_CATCH();
+		{
+			ErrorData  *edata;
+
+			/* A bad setting must not keep the server down. */
+			MemoryContextSwitchTo(oldcxt);
+			edata = CopyErrorData();
+			FlushErrorState();
+			ereport(WARNING,
+					(errmsg("pg_pure is not preloaded: %s", edata->message),
+					 errdetail("Each backend will try again when it first needs it.")));
+			FreeErrorData(edata);
+		}
+		PG_END_TRY();
 	}
 }

@@ -135,6 +135,31 @@ $node->safe_psql('postgres',
 like($err, qr/out of range|cannot be converted/,
 	'an int8 beyond int4 range is an ERROR, not a silent truncation');
 
+# An integral numeric is a bigint whatever its display scale, so patterns match.
+$node->safe_psql('postgres',
+	'CREATE FUNCTION shape(x numeric) RETURNS text LANGUAGE pg_pureu AS \'str x\'');
+is($node->safe_psql('postgres', 'SELECT shape(0.00), shape(2.00), shape(2.50)'),
+	'0L|2L|5L%2L', 'a numeric is a bigint if it is integral');
+$node->safe_psql('postgres',
+	'CREATE FUNCTION f8num(x float8) RETURNS numeric LANGUAGE pg_pureu AS \'x\'');
+is($node->safe_psql('postgres', 'SELECT f8num(9007199254740992)'), '9007199254740992',
+	'a double keeps all its digits as a numeric');
+
+# Pure strings are UTF-8, so text is converted in a database that is not.
+$node->safe_psql('postgres',
+	"CREATE DATABASE latin1 ENCODING 'LATIN1' LOCALE 'C' TEMPLATE template0");
+$node->safe_psql('latin1', $_)
+  for 'CREATE EXTENSION pg_pureu',
+  q{CREATE FUNCTION len(x text) RETURNS int LANGUAGE pg_pureu AS '#x'},
+  q{CREATE FUNCTION e_acute() RETURNS text LANGUAGE pg_pureu AS 'chr 233'};
+is($node->safe_psql('latin1',
+	q{SELECT len(chr(233)), encode(convert_to(e_acute(), 'LATIN1'), 'hex')}),
+	'1|e9', 'text is converted to and from the database encoding');
+$node->safe_psql('postgres',
+	'CREATE FUNCTION surrogate() RETURNS text LANGUAGE pg_pureu AS \'chr 0xD800\'');
+($rc, $out, $err) = $node->psql('postgres', 'SELECT surrogate()', on_error_stop => 0);
+like($err, qr/invalid byte sequence/, 'text that is not valid UTF-8 is an ERROR');
+
 $node->stop('fast');
 my $log = slurp_file($node->logfile);
 my $crashes = () = $log =~ /was terminated by signal/g;

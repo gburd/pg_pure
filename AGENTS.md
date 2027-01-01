@@ -9,27 +9,30 @@ in `.agent-steering-domains.md`, which is local and not tracked.
 pg_pure makes Pure a procedural language in PostgreSQL 17, 18 and 19. It
 embeds libpure from github.com/gburd/pure-lang (branch `libpure-embeddable`,
 upstream PR #48). Two SQL languages come from one `pg_pure.so`: `pg_pureu`
-(untrusted, superuser-only) works now; `pg_pure` (trusted) is an installable
-stub until libpure gains a sandbox. We ultimately ship `pg_pure`.
+(untrusted, superuser-only) and `pg_pure` (trusted, on libpure's safe mode).
+Safe mode is hardening, not a security boundary, so `pg_pure` is not granted
+to PUBLIC. We ultimately ship `pg_pure`.
 
 ## Where work runs
 
-- **All builds, tests and measurements run on EC2 in the kiwi AWS account
-  (us-east-2), never on floki.** Greg asked for this on 2026-10-27.
+- **All builds, tests and measurements run on EC2 (or on a LAN host leased
+  with host-lease), never on floki or werk.** Greg asked for this on
+  2026-10-27. Use the AWS profile Greg has granted for the current work; the
+  kiwi, hound and breakfast accounts are gone.
 - The main dev box is Debian 13; FreeBSD boxes are launched per-test and
-  torn down. Coordinates and the teardown script live under `/tmp/pgpure_*`
-  on floki, never in the repo, and no AWS ID goes in the repo (pg_fts
-  rule 28).
+  torn down. Coordinates and the teardown script live under
+  `/scratch/pg_pure/`, never in the repo, and no AWS ID goes in the repo
+  (pg_fts rule 28). Spot boxes can be reclaimed at any time, so keep every
+  script and result on the local side, not only on the box.
 - Every resource gets the tags Owner=gburd, Purpose=pg_pure-dev and an
   Expires date. The dev box stops itself 12 hours after boot; push the stop
   time back if the work runs longer, and `start` it again after it stops.
 - Resolve AMIs at launch time and record the AMI next to any number kept.
-- Leave the kiwi account's other instances alone: they belong to other
+- Leave the account's other instances alone: they belong to other
   projects.
 - libpure is built from the fork and installed under a prefix; pg_pure is
-  built with `PURE_PREFIX` pointing there. On a JIT-enabled server (its
-  `llvmjit` links a different LLVM major than libpure) either remove the
-  server's JIT package or use the `-Bsymbolic` libpure (DESIGN.md 5/5a).
+  built with `PURE_PREFIX` pointing there. The fork's libpure hides its LLVM
+  symbols, so it coexists with the server's `llvmjit` (DESIGN.md 5/5a).
 - libpure changes go to the fork, never into this repo as vendored code or
   patches.
 

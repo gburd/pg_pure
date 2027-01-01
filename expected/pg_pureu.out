@@ -84,8 +84,7 @@ SELECT pi2(70000);
 ERROR:  pg_pureu: result 70000 is out of range for smallint
 CREATE FUNCTION psq8(n int8) RETURNS int8 LANGUAGE pg_pureu AS 'n*n';
 SELECT psq8(3037000500);
-ERROR:  pg_pureu: result 9223372037000250000L cannot be converted to bigint
-HINT:  Check the argument types your rules expect; an unmatched application stays unevaluated in Pure.
+ERROR:  pg_pureu: result 9223372037000250000L is out of range for bigint
 -- a text result must be a Pure string; an unmatched application is an error,
 -- not wrong text
 CREATE FUNCTION pbadtext(x int) RETURNS text LANGUAGE pg_pureu AS 'f x with f 1 = "one" end';
@@ -129,7 +128,7 @@ SELECT pzero();
 CREATE FUNCTION pleaka(x int) RETURNS int LANGUAGE pg_pureu AS 'x; helper y = y + 100';
 ERROR:  pg_pureu: cannot compile function "pleaka"
 DETAIL:  <stdin>, line 1: syntax error, unexpected ';', expecting when or with or ')'
-<stdin>, line 1: syntax error, unexpected ')', expecting ';'
+<stdin>, line 2: syntax error, unexpected ')', expecting ';'
 
 -- helper never became global, so a function that references it does not compile
 CREATE FUNCTION pleakb(x int) RETURNS int LANGUAGE pg_pureu AS 'helper x';
@@ -562,7 +561,7 @@ INSERT INTO trg_item (id, qty, price) VALUES (1, 3, 5.0), (2, 10, 2.5);
 SELECT id, qty, price, total FROM trg_item ORDER BY id;   -- total filled
  id | qty | price | total 
 ----+-----+-------+-------
-  1 |   3 |     5 |    15
+  1 |   3 |   5.0 |    15
   2 |  10 |   2.5 |    25
 (2 rows)
 

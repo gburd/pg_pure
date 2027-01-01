@@ -1,19 +1,10 @@
 # t/004_preload.pl -- behaviour of shared_preload_libraries='pg_pure'
 # (ROADMAP 1.6, DESIGN.md section 3).
 #
-# _PG_init warms both interpreters in the postmaster when preloaded, so the
-# postmaster pays the one-time LLVM codegen at startup. This test confirms the
-# preloaded server starts, warms without error, and serves Pure correctly from
-# forked backends with no crash.
-#
-# It also MEASURES, and records as diagnostics, the first-call cost of a fresh
-# backend with and without preload. As of this writing the warmed interpreter
-# state is NOT effectively inherited across fork: a forked backend re-pays the
-# per-function codegen on its first call, so preload does not lower first-call
-# latency (it only front-loads the cost into postmaster startup). The test
-# does not assert a speedup it cannot currently deliver; it asserts the
-# correctness and no-crash properties and prints the measured gap so a future
-# change that makes warm state fork-inheritable will show up here.
+# _PG_init creates and warms both interpreters in the postmaster, and every
+# backend inherits them through fork. This test checks that a fresh backend's
+# first call is then much cheaper, that its results are right, and that a
+# setting which cannot be loaded does not keep the server from starting.
 use strict;
 use warnings;
 use PostgreSQL::Test::Cluster;
@@ -72,8 +63,9 @@ note(sprintf('first call with preload: %.0f ms', $warm_ms));
 note(sprintf('preload first-call delta: %+.0f ms (negative means preload helped)',
 	$warm_ms - $cold_ms));
 
-# Correctness, not latency: a preloaded backend runs Pure correctly, and a
-# later backend does too (state inherited enough to be usable).
+# Seconds against a fraction of one, so a factor of 3 is a safe margin.
+cmp_ok($warm_ms, '<', $cold_ms / 3, 'preload makes the first call cheaper');
+
 is($warm->safe_psql('postgres', 'SELECT pm(100,2)'), '201',
 	'a backend under preload runs Pure correctly');
 is($warm->safe_psql('postgres', 'SELECT sum(pm(i,2)) FROM generate_series(1,1000) i'),
@@ -83,5 +75,12 @@ $warm->stop('fast');
 my $log = slurp_file($warm->logfile);
 my $crashes = () = $log =~ /was terminated by signal/g;
 is($crashes, 0, 'no backend crashed under shared_preload_libraries');
+
+$warm->append_conf('postgresql.conf', "pg_pure.using = 'no_such_module'\n");
+$warm->start;
+my ($rc, $out, $err) = $warm->psql('postgres', 'SELECT pm(6,7)');
+like($err, qr/cannot load module "no_such_module"/,
+	'a module that cannot be preloaded is reported by the first call');
+$warm->stop('fast');
 
 done_testing();

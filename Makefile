@@ -18,7 +18,7 @@ MODULE_big = pg_pure
 OBJS = pg_pure.o
 
 EXTENSION = pg_pure pg_pureu
-DATA = pg_pure--0.1.sql pg_pureu--0.1.sql
+DATA = pg_pure--0.1.sql pg_pure--0.1--0.2.sql pg_pureu--0.1.sql
 
 REGRESS = pg_pureu pg_pure
 
@@ -28,7 +28,7 @@ REGRESS = pg_pureu pg_pure
 TAP_TESTS = 1
 
 PG_CPPFLAGS = -I$(PURE_PREFIX)/include
-SHLIB_LINK = -L$(PURE_PREFIX)/lib -Wl,-rpath,$(PURE_PREFIX)/lib -lpure
+SHLIB_LINK = -L$(PURE_PREFIX)/lib -Wl,-rpath,$(PURE_PREFIX)/lib -lpure -lgmp
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

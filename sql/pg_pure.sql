@@ -1,4 +1,26 @@
-CREATE EXTENSION IF NOT EXISTS pg_pure;
+-- an installation from 0.1, which granted the language to PUBLIC, loses that
+-- grant on update
+CREATE EXTENSION pg_pure VERSION '0.1';
+SELECT has_language_privilege('public', 'pg_pure', 'USAGE') AS public_usage;
+ALTER EXTENSION pg_pure UPDATE;
+SELECT extversion FROM pg_extension WHERE extname = 'pg_pure';
+
+-- no role but a superuser may write pg_pure functions until granted
+CREATE ROLE regress_pure_user;
+GRANT CREATE ON SCHEMA public TO regress_pure_user;
+SET ROLE regress_pure_user;
+CREATE FUNCTION tnogrant() RETURNS int LANGUAGE pg_pure AS '1';
+RESET ROLE;
+GRANT USAGE ON LANGUAGE pg_pure TO regress_pure_user;
+SET ROLE regress_pure_user;
+CREATE FUNCTION tgrant() RETURNS int LANGUAGE pg_pure AS '1';
+SELECT tgrant();
+RESET ROLE;
+DROP FUNCTION tgrant();
+REVOKE USAGE ON LANGUAGE pg_pure FROM regress_pure_user;
+REVOKE CREATE ON SCHEMA public FROM regress_pure_user;
+DROP ROLE regress_pure_user;
+SELECT has_language_privilege('public', 'pg_pure', 'USAGE') AS public_usage;
 
 -- pg_pure is the TRUSTED language: a non-superuser may create functions, and
 -- the sandbox (libpure --safe, armed) stops a body escaping the language.
