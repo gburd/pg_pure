@@ -53,7 +53,9 @@ DD="$(mktemp -d)/data"
 } >> "$DD/postgresql.conf"
 PURELIB="$PURE_PREFIX/lib/pure" "$PG_BIN/pg_ctl" -D "$DD" -l "$DD/log" -w start >/dev/null
 rc=0
-make -s installcheck PG_CONFIG="$PG_CONFIG" PGHOST=/tmp PGPORT=5999 PGUSER=postgres || rc=$?
+# TAP_TESTS makes installcheck run t/*.pl too; they have their own step below.
+make -s installcheck PG_CONFIG="$PG_CONFIG" PGHOST=/tmp PGPORT=5999 PGUSER=postgres \
+	PROVE_TESTS=ci/noop.pl || rc=$?
 "$PG_BIN/pg_ctl" -D "$DD" -m fast stop >/dev/null || true
 if grep -q "terminated by signal" "$DD/log"; then
 	echo "FAIL: a backend crashed during the regression suite"
