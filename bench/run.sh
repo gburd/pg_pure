@@ -2,11 +2,12 @@
 # bench/run.sh -- benchmark pg_pure against PL/pgSQL, PL/Python and PL/Perl.
 #
 # pg_pure's cost is bimodal and both numbers matter:
-#   - COLD: the first call to a given function in a backend compiles it with
-#     LLVM, which costs seconds.  Preload warms the postmaster, but a forked
-#     backend does not inherit the warmed codegen (ROADMAP 1.6), so each new
-#     connection pays this once per distinct function.
+#   - COLD: the first pg_pure call in a backend creates the interpreter and
+#     LLVM-compiles the prelude code it reaches, which costs seconds, unless
+#     pg_pure is in shared_preload_libraries and the backend inherits a
+#     warmed interpreter.  A further function's first call costs tens of ms.
 #   - WARM: every call after the first in the same backend is fast.
+# Run it once with and once without preload to see both cold figures.
 # This harness reports BOTH: cold first-call latency (one timed call in a fresh
 # connection) and warm steady-state throughput (many calls in one connection,
 # so the one-time compile is amortized away).  The other three languages have
@@ -28,6 +29,9 @@ PSQL="$PGBIN/psql -X -tA -h $HOST -p $PORT -U postgres -d $DB"
 
 CHOL_A="ARRAY[[4.0,12,-16],[12,37,-43],[-16,-43,98]]::float8[]"
 CHOL_B="ARRAY[1.0,2,3]::float8[]"
+# Uncorrelated subqueries, so the 18x18 system is read once per statement.
+CHOL18_A="(SELECT a FROM chol18)"
+CHOL18_B="(SELECT b FROM chol18)"
 WORK=$(cat <<EOF
 fib	fib_plpgsql	fib_plpgsql((i % 90) + 1)	fib_plpgsql(45)
 fib	fib_plpython	fib_plpython((i % 90) + 1)	fib_plpython(45)
@@ -39,6 +43,8 @@ hsum	hsum_plperl	hsum_plperl((i % 200) + 1)	hsum_plperl(100)
 hsum	hsum_pure	hsum_pure((i % 200) + 1)	hsum_pure(100)
 chol	chol_plpgsql	chol_plpgsql($CHOL_A, $CHOL_B)	chol_plpgsql($CHOL_A, $CHOL_B)
 chol	chol_pure	chol_pure($CHOL_A, $CHOL_B)	chol_pure($CHOL_A, $CHOL_B)
+chol18	chol18_plpgsql	chol_plpgsql($CHOL18_A, $CHOL18_B)	chol_plpgsql($CHOL18_A, $CHOL18_B)
+chol18	chol18_pure	chol_pure($CHOL18_A, $CHOL18_B)	chol_pure($CHOL18_A, $CHOL18_B)
 EOF
 )
 
@@ -78,6 +84,7 @@ echo "# pg_pure benchmark"
 echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "# box:       $BOX  (EC2 $INSTTYPE)"
 echo "# postgres:  $PGVER"
+echo "# preload:   $($PSQL -c "SHOW shared_preload_libraries" | head -1)"
 echo "# method:    warm = median of $REPS interleaved runs of $ITERS calls in one"
 echo "#            warmed backend; cold = first call in a fresh connection."
 echo "# figures:   warm_us_per_call (steady state) and cold_ms (first-call latency)."

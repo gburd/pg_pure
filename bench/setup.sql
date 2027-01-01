@@ -99,3 +99,15 @@ END $$;
 
 CREATE OR REPLACE FUNCTION chol_pure(a float8[], b float8[]) RETURNS float8[]
   LANGUAGE pg_pureu AS $PURE$ using gsl::linalg; gsl::linalg::cholesky_solve a b $PURE$;
+
+-- An 18x18 SPD system (a Hilbert matrix plus 18 on the diagonal), the top of
+-- the 5..18 range the pg.ddx.io comparison used.  The work grows as n^3 in
+-- PL/pgSQL, so the gap to the compiled solve depends on the size.
+DROP TABLE IF EXISTS chol18;
+CREATE TABLE chol18 AS SELECT
+  (SELECT array_agg(r ORDER BY i) FROM
+     (SELECT i, array_agg(1.0 / (i + j - 1) + CASE WHEN i = j THEN 18 ELSE 0 END
+                          ORDER BY j) AS r
+        FROM generate_series(1, 18) i, generate_series(1, 18) j GROUP BY i) s
+  )::float8[] AS a,
+  ARRAY(SELECT g::float8 FROM generate_series(1, 18) g) AS b;
