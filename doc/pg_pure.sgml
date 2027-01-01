@@ -890,17 +890,17 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
 
   <para>
    Measured on an EC2 c7i.4xlarge, Debian 13, libpure on LLVM 21, PostgreSQL
-   18, 2026-12-31 (and PostgreSQL 17, 18 and 19 on 2026-11-24).  The harness
+   18, 2027-01-01 (and PostgreSQL 17, 18 and 19 on 2026-11-24).  The harness
    and full results are under <filename>bench/</filename>.
   </para>
 
   <para>
    The first pg_pure call in a new backend creates the interpreter and
-   LLVM-compiles the prelude code that call reaches: about 4.7 seconds with
-   <literal>pg_pure.using = 'math'</literal> and 9.1 seconds with
+   LLVM-compiles the prelude code that call reaches: about 5.1 seconds with
+   <literal>pg_pure.using = 'math'</literal> and 10.1 seconds with
    <literal>'math gsl::linalg'</literal>.  With
    <literal>shared_preload_libraries = 'pg_pure'</literal> the postmaster does
-   that once and every backend inherits it, so the first call takes 0.15 and
+   that once and every backend inherits it, so the first call takes 0.14 and
    0.3 seconds respectively.  The cost is once per backend; the first call of
    each further function costs tens of milliseconds.  PL/pgSQL, PL/Python and
    PL/Perl each start a function in under 15 ms.
@@ -916,10 +916,10 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
      <row><entry>workload</entry><entry>pg_pure</entry><entry>PL/pgSQL</entry><entry>PL/Python</entry><entry>PL/Perl</entry></row>
     </thead>
     <tbody>
-     <row><entry>fib (iterative Fibonacci)</entry><entry>8.9</entry><entry>4.1</entry><entry>1.8</entry><entry>2.8</entry></row>
-     <row><entry>hsum (sum of i*i as numeric)</entry><entry>91.0</entry><entry>17.4</entry><entry>4.4</entry><entry>3.1</entry></row>
-     <row><entry>chol (3x3 SPD solve, float8[])</entry><entry>1.4</entry><entry>5.8</entry><entry>-</entry><entry>-</entry></row>
-     <row><entry>chol (18x18 SPD solve)</entry><entry>3.8</entry><entry>159.6</entry><entry>-</entry><entry>-</entry></row>
+     <row><entry>fib (iterative Fibonacci)</entry><entry>10.4</entry><entry>4.6</entry><entry>2.0</entry><entry>3.2</entry></row>
+     <row><entry>hsum (sum of i*i as numeric)</entry><entry>106.0</entry><entry>19.5</entry><entry>4.8</entry><entry>3.4</entry></row>
+     <row><entry>chol (3x3 SPD solve, float8[])</entry><entry>1.6</entry><entry>6.7</entry><entry>-</entry><entry>-</entry></row>
+     <row><entry>chol (18x18 SPD solve)</entry><entry>4.3</entry><entry>179.2</entry><entry>-</entry><entry>-</entry></row>
     </tbody>
    </tgroup>
   </informaltable>
@@ -930,7 +930,7 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
    <type>numeric</type>).  Where the body calls a compiled routine, as
    <literal>chol</literal> does through
    <function>gsl::linalg::cholesky_solve</function>, it beats a hand-written
-   PL/pgSQL solve, by 4x for a 3x3 system and 42x for an 18x18 one, because
+   PL/pgSQL solve, by 4x for a 3x3 system and 41x for an 18x18 one, because
    GSL's compiled C does the work and Pure is only the glue.  The draw of pg_pure is expressiveness and reaching
    compiled numerical libraries, not raw per-call throughput.
   </para>

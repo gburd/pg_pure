@@ -43,15 +43,15 @@ for like:
 
 Each run records its box, instance type, PostgreSQL version, preload, date and
 loop size.  `results-2026-11-24.txt` holds a run of 0.12.0 on all three
-supported PostgreSQL versions; `results-2026-12-31.txt` a run of 0.12.2 on
+supported PostgreSQL versions; `results-2027-01-01.txt` a run of 0.12.2 on
 PostgreSQL 18 with and without preload.
 
-## What the numbers say (c7i.4xlarge, Debian 13, PG 18, 2026-12-31)
+## What the numbers say (c7i.4xlarge, Debian 13, PG 18, 2027-01-01)
 
 **The first call in a backend is expensive unless the server preloads
 pg_pure.**  It creates the interpreter and LLVM-compiles the prelude code it
 reaches.  With `pg_pure.using = 'math gsl::linalg'`, as here, that takes about
-**9.1 seconds** without preload and **0.3 seconds** with it.  It happens once
+**10.1 seconds** without preload and **0.3 seconds** with it.  It happens once
 per backend: the first call of each further function costs tens of ms.
 PL/pgSQL, PL/Python and PL/Perl all start a function in under 15 ms.
 
@@ -59,17 +59,17 @@ PL/pgSQL, PL/Python and PL/Perl all start a function in under 15 ms.
 
 | workload | pg_pure | PL/pgSQL | PL/Python | PL/Perl |
 |----------|--------:|---------:|----------:|--------:|
-| fib    (us/call) |   8.9 |   4.1 |  1.8 |  2.8 |
-| hsum   (us/call) |  91.0 |  17.4 |  4.4 |  3.1 |
-| chol   (us/call) |   1.4 |   5.8 |   -  |   -  |
-| chol18 (us/call) |   3.8 | 159.6 |   -  |   -  |
+| fib    (us/call) |  10.4 |   4.6 |  2.0 |  3.2 |
+| hsum   (us/call) | 106.0 |  19.5 |  4.8 |  3.4 |
+| chol   (us/call) |   1.6 |   6.7 |   -  |   -  |
+| chol18 (us/call) |   4.3 | 179.2 |   -  |   -  |
 
 - On scalar recursion (`fib`), pg_pure is 2x to 5x slower than the others.
 - On exact-number work (`hsum`), pg_pure is far slower: its numbers are exact
   rationals promoted through GMP and converted to `numeric`, which costs more
   than native integer or float arithmetic.
 - On the compiled-C path (`chol`), pg_pure is about **4x faster** than a
-  hand-written PL/pgSQL Cholesky at 3x3 and about **42x faster** at 18x18:
+  hand-written PL/pgSQL Cholesky at 3x3 and about **41x faster** at 18x18:
   the PL/pgSQL solve grows as n^3, while the GSL call is mostly the fixed
   cost of converting the arrays.
 
@@ -81,8 +81,8 @@ SQL by a wide margin; on scalar or exact-number loops it is slower, and
 without preload every new backend pays seconds on its first call.
 
 This is a cloud VM with boost, idle states and pinning uncontrolled, so the
-verdict is NOISY: the PL/pgSQL rows moved by up to 5% between the November
-and December runs.  The cold-call and 18x18 effects are far larger than that.
+verdict is NOISY: two boxes of this type differed by 12 to 13% on the
+PL/pgSQL rows.  The cold-call and 18x18 effects are far larger than that.
 
 0.12.0 retracted an earlier "~40x faster than PL/pgSQL" figure for the
 Cholesky solve, saying it came from a single warmed call.  That retraction was

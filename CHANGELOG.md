@@ -90,9 +90,9 @@ language open to the escapes and crashes below.
   itself as such, so it never created or warmed the interpreters, and every
   backend paid the full first-call cost.  With
   `shared_preload_libraries = 'pg_pure'` a backend's first call now takes
-  about 0.3 s instead of about 9.1 s with `pg_pure.using = 'math
-  gsl::linalg'`, and about 0.15 s instead of 4.7 s with `'math'` (PG 18,
-  c7i.4xlarge; `bench/results-2026-12-31.txt`).
+  about 0.3 s instead of about 10.1 s with `pg_pure.using = 'math
+  gsl::linalg'`, and about 0.14 s instead of 5.1 s with `'math'` (PG 18,
+  c7i.4xlarge; `bench/results-2027-01-01.txt`).
 
 ### Changed
 - Pure's stack limit is now three quarters of `max_stack_depth`, counted from
@@ -110,15 +110,15 @@ language open to the escapes and crashes below.
   preload did not lower it only because of the `_PG_init` bug above; the
   warmed interpreter does survive fork.  The 9 s figure is right for a
   server that loads `gsl::linalg` into every interpreter, as the benchmark
-  did; with only `math` it is about 4.7 s.
+  did; with only `math` it is about 5 s.
 - 0.12.0 retracted the 0.4.0 claim that the compiled Cholesky solve runs
   "about 40x faster" than PL/pgSQL, on the grounds that it came from one
   warmed call.  That retraction was itself wrong about the cause.  The 40x
   came from 300 solves of 5x5 to 18x18 systems; the 4x came from a 3x3
   system.  The hand-written PL/pgSQL solve grows as n^3 while the GSL call
   is mostly fixed overhead, so both figures hold at their own sizes.
-  `bench/` now also times an 18x18 solve: 3.8 us in pg_pure against 159.6
-  us in PL/pgSQL, about 42x.
+  `bench/` now also times an 18x18 solve: 4.3 us in pg_pure against 179.2
+  us in PL/pgSQL, about 41x.
 - The README said an unprivileged user can write `pg_pure` functions
   safely, "the way PL/Perl's plperl is safe".  The review above shows it was
   not, and safe mode is not a security boundary.

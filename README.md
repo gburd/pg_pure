@@ -320,16 +320,16 @@ needs to understand.
 ## Performance
 
 Measured on an EC2 c7i.4xlarge, Debian 13, libpure on LLVM 21: PostgreSQL
-17/18/19 on 2026-11-24, PostgreSQL 18 again on 2026-12-31 with 0.12.2
-(warm figures below are from the 2026-12-31 run).  The harness and the full
+17/18/19 on 2026-11-24, PostgreSQL 18 again on 2027-01-01 with 0.12.2
+(warm figures below are from the 2027-01-01 run).  The harness and the full
 results are in `bench/`.
 
 **The first call in a backend is expensive unless you preload.**  The first
 pg_pure call in a new backend creates the interpreter and LLVM-compiles the
-prelude code that call reaches: about 4.7 s with `pg_pure.using = 'math'`
-and 9.1 s with `'math gsl::linalg'`.  With
+prelude code that call reaches: about 5.1 s with `pg_pure.using = 'math'`
+and 10.1 s with `'math gsl::linalg'`.  With
 `shared_preload_libraries = 'pg_pure'` the postmaster does that once and every
-backend inherits it, so the first call takes 0.15 s and 0.3 s respectively.
+backend inherits it, so the first call takes 0.14 s and 0.3 s respectively.
 That cost is once per backend; the first call of each further function costs
 tens of ms.  PL/pgSQL, PL/Python and PL/Perl each start a function in under
 15 ms.  Preload, and long-lived connections, are the way to run pg_pure.
@@ -338,15 +338,15 @@ tens of ms.  PL/pgSQL, PL/Python and PL/Perl each start a function in under
 
 | workload | pg_pure | PL/pgSQL | PL/Python | PL/Perl |
 |----------|--------:|---------:|----------:|--------:|
-| fib  (iterative Fibonacci) |   8.9 |   4.1 |  1.8 |  2.8 |
-| hsum (sum of i*i as numeric) |  91.0 |  17.4 |  4.4 |  3.1 |
-| chol (3x3 SPD solve, float8[]) |   1.4 |   5.8 |   -  |   -  |
-| chol (18x18 SPD solve) |   3.8 | 159.6 |   -  |   -  |
+| fib  (iterative Fibonacci) |  10.4 |   4.6 |  2.0 |  3.2 |
+| hsum (sum of i*i as numeric) | 106.0 |  19.5 |  4.8 |  3.4 |
+| chol (3x3 SPD solve, float8[]) |   1.6 |   6.7 |   -  |   -  |
+| chol (18x18 SPD solve) |   4.3 | 179.2 |   -  |   -  |
 
 pg_pure is 2x to 5x slower on scalar recursion and much slower on exact-number
 work (its integers are GMP rationals converted to `numeric`).  Where the body
 calls a compiled routine, as `chol` does through `gsl::linalg::cholesky_solve`,
-it beats a hand-written PL/pgSQL solve, by 4x for a 3x3 system and 42x for an
+it beats a hand-written PL/pgSQL solve, by 4x for a 3x3 system and 41x for an
 18x18 one, because GSL's compiled C does the work and Pure is only the glue.
 The draw of pg_pure is expressiveness and reaching compiled numerical
 libraries, not raw per-call throughput.

@@ -1,0 +1,68 @@
+# pg_pure 0.12.2 benchmark, PostgreSQL 18 only, with and without preload.
+# Box: EC2 c7i.4xlarge (16 vCPU, on demand, us-west-2), Debian 13 AMI
+# ami-05483ba1af71061b7, THP always.  A cloud VM: boost, idle states and
+# pinning are not controlled, so the verdict is NOISY.  An earlier build of
+# the same code on another c7i.4xlarge ran the PL/pgSQL rows 12 to 13%
+# faster, so differences of that size mean nothing here.  libpure from the
+# fork's libpure-embeddable at 8147c777, LLVM 21.
+# pg_pure.using = 'math gsl::linalg' in the two tables, as in
+# results-2026-11-24.txt; the last section uses 'math' alone.
+========== PG 18, preload=none ==========
+# pg_pure benchmark
+# date:      2027-01-01T06:04:46Z
+# box:       Debian GNU/Linux 13 (trixie) x86_64  (EC2 c7i.4xlarge)
+# postgres:  18.7 (Debian 18.7-1.pgdg13+5)
+# preload:   
+# method:    warm = median of 7 interleaved runs of 20000 calls in one
+#            warmed backend; cold = first call in a fresh connection.
+# figures:   warm_us_per_call (steady state) and cold_ms (first-call latency).
+#
+function             warm_us/call        cold_ms
+fib_plpgsql                 4.620          0.687
+fib_plpython                1.996         11.601
+fib_plperl                  3.214          4.723
+fib_pure                   10.449      10122.261
+#
+hsum_plpgsql               19.524          0.666
+hsum_plpython               4.819         11.374
+hsum_plperl                 3.437          4.716
+hsum_pure                 106.012      10114.696
+#
+chol_plpgsql                6.691          1.024
+chol_pure                   1.613      10164.257
+#
+chol18_plpgsql            179.177          1.304
+chol18_pure                 4.315      10103.278
+#
+crashes: 0
+========== PG 18, preload=pg_pure ==========
+# pg_pure benchmark
+# date:      2027-01-01T06:11:21Z
+# box:       Debian GNU/Linux 13 (trixie) x86_64  (EC2 c7i.4xlarge)
+# postgres:  18.7 (Debian 18.7-1.pgdg13+5)
+# preload:   pg_pure
+# method:    warm = median of 7 interleaved runs of 20000 calls in one
+#            warmed backend; cold = first call in a fresh connection.
+# figures:   warm_us_per_call (steady state) and cold_ms (first-call latency).
+#
+function             warm_us/call        cold_ms
+fib_plpgsql                 4.659          0.987
+fib_plpython                2.019         15.727
+fib_plperl                  3.182         10.288
+fib_pure                   10.475        311.411
+#
+hsum_plpgsql               19.672          0.965
+hsum_plpython               4.967         15.904
+hsum_plperl                 3.419         10.014
+hsum_pure                 106.431        305.927
+#
+chol_plpgsql                6.749          1.753
+chol_pure                   1.679        303.928
+#
+chol18_plpgsql            179.547          2.118
+chol18_pure                 4.406        309.011
+#
+crashes: 0
+========== PG 18, pg_pure.using = 'math', 5 fresh backends each ==========
+preload=none    first call 5106 to 5144 ms, second function 87 to 94 ms
+preload=pg_pure first call  142 to 146 ms,  second function 78 to 89 ms

@@ -61,7 +61,7 @@ Both landed in the fork on `libpure-embeddable` (tip `ab12de13`):
       backend paid about 4.6 s on its first call (the interpreter plus the
       prelude code the call reaches). 0.12.2 creates and warms both
       interpreters in the postmaster; a forked backend's first call then
-      takes 0.15 to 0.3 s on PG 18 (c7i.4xlarge), against 4.7 to 9.1 s
+      takes 0.14 to 0.3 s on PG 18 (c7i.4xlarge), against 5.1 to 10.1 s
       without preload, depending on `pg_pure.using`. Each further function's
       first call costs tens of ms in either mode. The cost is per backend,
       not per function, as 0.12.0 claimed.
@@ -173,8 +173,8 @@ of them -- the Nix package (2.A), the TAP suite (2.B) and parameterized SPI
       function); warm, pg_pure is 2-5x slower on scalar recursion and much
       slower on exact-number loops, and beats a hand-written PL/pgSQL
       Cholesky only through the compiled gsl routine, by an amount that grows
-      with the matrix: about 4x at 3x3 and 42x at 18x18 (0.12.2 run,
-      `bench/results-2026-12-31.txt`). The 0.12.0 retraction of "~40x" was
+      with the matrix: about 4x at 3x3 and 41x at 18x18 (0.12.2 run,
+      `bench/results-2027-01-01.txt`). The 0.12.0 retraction of "~40x" was
       itself wrong (CHANGELOG, 0.12.2).
 
 Gate: phase 1 gate, plus the module tests and the property suite.
