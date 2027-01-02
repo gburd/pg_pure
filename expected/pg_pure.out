@@ -174,8 +174,9 @@ SELECT tmul(2, 2);   -- still alive after all of the above
 -- leaked.
 CREATE FUNCTION tescape(x int) RETURNS int LANGUAGE pg_pure AS
   '0); leaked = 999; (0';
-ERROR:  pg_pure: function "tescape" must be a single expression
-DETAIL:  the body closes a bracket it did not open.
+ERROR:  pg_pure: cannot compile function "tescape"
+DETAIL:  <stdin>, line 1: syntax error, unexpected ';', expecting when or with or end of input
+
 CREATE FUNCTION treadleak(x int) RETURNS text LANGUAGE pg_pure AS 'str leaked';
 SELECT treadleak(1);   -- "leaked", unbound: the escape never ran
  treadleak 
@@ -186,8 +187,9 @@ SELECT treadleak(1);   -- "leaked", unbound: the escape never ran
 -- an escape that closes a with-block and then defines a global is refused too
 CREATE FUNCTION tescape2(x int) RETURNS int LANGUAGE pg_pure AS
   '0) end; leaked2 = 1; __z a = a when a = (0';
-ERROR:  pg_pure: function "tescape2" must be a single expression
-DETAIL:  the body closes a bracket it did not open.
+ERROR:  pg_pure: cannot compile function "tescape2"
+DETAIL:  <stdin>, line 1: syntax error, unexpected end, expecting when or with or end of input
+
 SELECT tmul(2, 2);   -- still alive
  tmul 
 ------
@@ -247,6 +249,9 @@ SELECT ARRAY(SELECT round(v::numeric, 10) FROM unnest(
  {28.5833333333,-7.6666666667,1.3333333333}
 (1 row)
 
+-- an empty system is an error, not the end of the backend
+SELECT chol_solve_gsl('{}', '{}');
+ERROR:  pg_pure: uncaught exception: gsl::linalg::solve_failed
 -- the gsl solve and the pure-Pure solve agree
 SELECT (SELECT round(max(abs(g[i]-p[i]))::numeric, 12)
         FROM generate_subscripts(g, 1) i) AS gsl_vs_pure_maxdiff

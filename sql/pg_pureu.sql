@@ -55,8 +55,8 @@ SELECT pzero();
 
 -- a ';' in a body must NOT leak a global rule into other functions
 -- a ';' in a body cannot define a global rule other functions could see.
--- The body is wrapped in parentheses, so a ';' makes it a compile error at
--- CREATE time rather than silently leaking a 'helper' definition.
+-- A body must be one expression, so a ';' makes it a compile error at CREATE
+-- time rather than silently leaking a 'helper' definition.
 CREATE FUNCTION pleaka(x int) RETURNS int LANGUAGE pg_pureu AS 'x; helper y = y + 100';
 -- helper never became global, so a function that references it does not compile
 CREATE FUNCTION pleakb(x int) RETURNS int LANGUAGE pg_pureu AS 'helper x';

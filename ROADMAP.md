@@ -7,7 +7,8 @@ test in it actually ran.
 
 ## Phase 0: libpure prerequisites (in github.com/gburd/pure-lang) -- DONE
 
-Both landed in the fork on `libpure-embeddable` (tip `ab12de13`):
+Both landed in the fork on `libpure-embeddable` (tip `ab12de13`), and are in its
+release `pure-0.68.1`, which pg_pure 0.13.0 and later need:
 
 - [x] 0.1 libpure no longer exports its LLVM symbols, so it cannot clash with
       a host's `llvmjit` of a different LLVM major (commit "Hide libpure's
@@ -202,9 +203,8 @@ Gate: phase 1 gate, plus the module tests and the property suite.
       in depth, not a fix for a present hole. The state-leak channel it was
       meant to close (a body defining a top-level rule that another function
       in the backend inherits) is closed at compile time as of 0.6.2 -- a
-      body must be a single expression (tightened in 0.12.2 against `#!`,
-      `using`-line comments, argument names and parse-error recovery). If a
-      future need appears (a
+      body must be a single expression, which libpure's parser has enforced
+      since 0.13.0. If a future need appears (a
       multi-tenant trusted workload, or a module with mutable global state),
       the minimal form keys an interpreter by effective `GetUserId()` for
       SECURITY DEFINER functions only, created lazily with a small cap,

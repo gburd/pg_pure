@@ -9,7 +9,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     pure-lang = {
-      url = "github:gburd/pure-lang/libpure-embeddable";
+      url = "github:gburd/pure-lang/pure-0.68.1";
       flake = false;
     };
   };
@@ -27,7 +27,7 @@
         # whose own JIT links a different LLVM (DESIGN.md section 5).
         libpure = pkgs.stdenv.mkDerivation {
           pname = "libpure";
-          version = "0.68-fork-${builtins.substring 0 7 pure-lang.rev}";
+          version = "0.68.1";
           src = pure-lang;
           sourceRoot = "source/pure";
 

@@ -116,7 +116,7 @@ CREATE FUNCTION vscale(v float8[], k float8) RETURNS float8[]
 SELECT vscale(ARRAY[1,2,3]::float8[], 10.0);      -- {10,20,30}
 
 CREATE FUNCTION mtransp(m float8[]) RETURNS float8[]
-  LANGUAGE pg_pure AS $$ using gsl::matrix; transpose m $$;
+  LANGUAGE pg_pureu AS $$ using gsl::matrix; transpose m $$;
 SELECT mtransp(ARRAY[[1,2,3],[4,5,6]]::float8[]);  -- {{1,4},{2,5},{3,6}}
 ```
 
@@ -176,7 +176,8 @@ operation. AFTER and statement triggers ignore the return value.
 
 - PostgreSQL **17, 18, or 19**. All three build and pass the regression suite,
   gated in CI against the released PGDG packages.
-- **libpure**, built from the fork below. It is not packaged; you build it once.
+- **libpure 0.68.1 or later**, from the fork below. Older versions lack
+  functions that pg_pure calls.
 - A C toolchain and the server headers (`postgresql-server-dev-NN`).
 
 ### Building libpure (once)
@@ -186,13 +187,18 @@ host process (it does not call `exit()`, returns exceptions to the host, and
 offers hooks for query-cancel and the stack limit). Build and install it from:
 
 ```sh
-git clone --branch libpure-embeddable https://github.com/gburd/pure-lang.git
+git clone --depth 1 --branch pure-0.68.1 https://github.com/gburd/pure-lang.git
 cd pure-lang/pure
 autoreconf -fi
 ./configure --prefix=$HOME/pure --with-tool-prefix=$(llvm-config --bindir) --enable-release
 make -j
 make install          # installs libpure.so + headers + the prelude under $HOME/pure
 ```
+
+The [release page](https://github.com/gburd/pure-lang/releases/tag/pure-0.68.1)
+also has packages. On Debian 13, `libpure8`, `pure` and `pure-dev` are enough to
+build and run pg_pure with `PURE_PREFIX=/usr`. They do not include the add-on
+modules (`gsl`, `mpfr`, `dict`, `rational`), which you build from the source.
 
 libpure needs LLVM (20.1+; tested with 21) and GMP/MPFR/readline. On Debian:
 `apt install llvm-21-dev clang-21 libgmp-dev libmpfr-dev libreadline-dev`.
@@ -312,10 +318,11 @@ needs to understand.
 - **A `statement_timeout` or `pg_terminate_backend` cancels a running Pure
   computation**, including an infinite loop, through libpure's interrupt hook.
 
-- **Put a space between an operator and a comment.** `x+/* one */1` is
-  refused, because Pure may read the slash as part of the operator. Very long
-  or deeply nested bodies (several hundred terms in one sum) are refused with
-  "too deep"; use a list and `foldl` instead.
+- **Very long or deeply nested bodies are refused** with "too deep" (more than
+  about 1700 terms in one sum, with the default `max_stack_depth`). Use a list
+  and `foldl` instead.
+
+- **`using namespace` is refused.** Write the full name, such as `sql::query`.
 
 ## Performance
 

@@ -143,6 +143,8 @@ CREATE FUNCTION chol_solve_gsl(a float8[], b float8[]) RETURNS float8[]
 SELECT ARRAY(SELECT round(v::numeric, 10) FROM unnest(
   chol_solve_gsl(ARRAY[[4.0,12,-16],[12,37,-43],[-16,-43,98]]::float8[], ARRAY[1.0,2,3]::float8[])
 ) v) AS gsl_solve;
+-- an empty system is an error, not the end of the backend
+SELECT chol_solve_gsl('{}', '{}');
 -- the gsl solve and the pure-Pure solve agree
 SELECT (SELECT round(max(abs(g[i]-p[i]))::numeric, 12)
         FROM generate_subscripts(g, 1) i) AS gsl_vs_pure_maxdiff

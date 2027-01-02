@@ -23,7 +23,7 @@ permissions:
 env:
   DEBIAN_FRONTEND: noninteractive
   LLVM_MAJOR: "21"
-  PURE_REF: libpure-embeddable
+  PURE_REF: pure-0.68.1
 
 jobs:
   release:
@@ -81,16 +81,12 @@ jobs:
             postgresql-18 postgresql-server-dev-18
           sudo apt-get remove -y postgresql-18-jit 2>/dev/null || true
 
-      - name: Resolve libpure commit
-        id: pure
-        run: echo "sha=$(git ls-remote https://github.com/gburd/pure-lang.git refs/heads/${PURE_REF} | cut -f1)" >> "$GITHUB_OUTPUT"
-
       - name: Cache libpure
         id: purecache
         uses: actions/cache@v4
         with:
           path: ~/pure
-          key: libpure-${{ steps.pure.outputs.sha }}-llvm${{ env.LLVM_MAJOR }}-${{ runner.os }}-mod1
+          key: libpure-${{ env.PURE_REF }}-llvm${{ env.LLVM_MAJOR }}-${{ runner.os }}-mod1
 
       - name: Build libpure (and the gsl module) from the fork
         if: steps.purecache.outputs.cache-hit != 'true'

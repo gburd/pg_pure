@@ -66,9 +66,9 @@ Build pg_pure against it (from the repo root, with a PostgreSQL's pg_config):
 
 ## Notes
 
-- Pin the fork: the `pure-lang` input tracks the `libpure-embeddable` branch.
-  Run `nix flake update pure-lang` to move to a newer fork commit, then
-  re-qualify pg_pure against it.
+- The `pure-lang` input is a release tag of the fork (`pure-0.68.1`).  To move
+  to another release, change the tag and the `libpure` version in `flake.nix`,
+  run `nix flake update pure-lang`, and re-qualify pg_pure against it.
 - Known cosmetic warning: loading a gsl module prints
   `gsl/common.pure, line 12: libgsl: cannot open shared object file`. This is
   the fork module's redundant explicit `using "lib:libgsl"`; the module still

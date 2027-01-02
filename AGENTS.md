@@ -7,7 +7,7 @@ in `.agent-steering-domains.md`, which is local and not tracked.
 ## What this is
 
 pg_pure makes Pure a procedural language in PostgreSQL 17, 18 and 19. It
-embeds libpure from github.com/gburd/pure-lang (branch `libpure-embeddable`,
+embeds libpure from github.com/gburd/pure-lang (the release tag `pure-0.68.1`;
 upstream PR #48). Two SQL languages come from one `pg_pure.so`: `pg_pureu`
 (untrusted, superuser-only) and `pg_pure` (trusted, on libpure's safe mode).
 Safe mode is hardening, not a security boundary, so `pg_pure` is not granted

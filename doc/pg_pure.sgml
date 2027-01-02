@@ -163,9 +163,10 @@ SELECT fib(100);        -- 354224848179261915075
     runtime safe to embed in a host process: it does not call
     <function>exit()</function>, it returns exceptions to the host, and it
     offers hooks for query-cancel and the stack limit.  Build and install it
-    from the <literal>libpure-embeddable</literal> branch:
+    from the release tag <literal>pure-0.68.1</literal> (older versions lack
+    functions that <filename>pg_pure</filename> calls):
 <programlisting>
-git clone --branch libpure-embeddable https://github.com/gburd/pure-lang.git
+git clone --depth 1 --branch pure-0.68.1 https://github.com/gburd/pure-lang.git
 cd pure-lang/pure
 autoreconf -fi
 ./configure --prefix=$HOME/pure --with-tool-prefix=$(llvm-config --bindir) --enable-release
@@ -268,10 +269,10 @@ pg_pure.using = 'math'      # modules every interpreter loads; default: math
   </para>
 
   <para>
-   A body is compiled as a single parenthesized expression.  A body that tries
-   to close that parenthesis and add a top-level definition is rejected at
-   definition time, so one trusted function cannot leak interpreter state to
-   the next in the same backend.  The two interpreters never collide, because
+   libpure's parser accepts a body only if it is a single expression.  A body
+   that tries to add a top-level definition is rejected at definition time, so
+   one trusted function cannot leak interpreter state to the next in the same
+   backend.  The two interpreters never collide, because
    the function cache keys on the interpreter, and a <literal>pg_pure</literal>
    function that calls a <literal>pg_pureu</literal> one resumes in its own
    interpreter when the inner call returns.
@@ -421,7 +422,7 @@ CREATE FUNCTION vscale(v float8[], k float8) RETURNS float8[]
 SELECT vscale(ARRAY[1,2,3]::float8[], 10.0);       -- {10,20,30}
 
 CREATE FUNCTION mtransp(m float8[]) RETURNS float8[]
-  LANGUAGE pg_pure AS $$ using gsl::matrix; transpose m $$;
+  LANGUAGE pg_pureu AS $$ using gsl::matrix; transpose m $$;
 SELECT mtransp(ARRAY[[1,2,3],[4,5,6]]::float8[]);  -- {{1,4},{2,5},{3,6}}
 </programlisting>
    A <type>float8[]</type> with a NULL element, or more than two dimensions,
@@ -848,13 +849,10 @@ CREATE FUNCTION solve_spd(a float8[], b float8[]) RETURNS float8[]
    Each refusal is an SQL ERROR and the backend survives; every route has a
    regression case in <filename>sql/pg_pure.sql</filename> or
    <filename>t/009_sandbox.pl</filename>, verified on PostgreSQL 17, 18 and
-   19.  A separate guard, independent of libpure, keeps
-   a body from defining a top-level Pure rule: the body is compiled as a single
-   parenthesized expression and is rejected at definition time if it closes a
-   bracket it did not open or leaves one open.  That closes the state-leak
-   channel between trusted functions in one backend; libpure's safe mode blocks
-   the routes out of the language, not top-level definitions, so this guard is
-   what keeps one function's interpreter state private from the next.
+   19.  A body cannot define a top-level Pure rule either, because
+   <filename>pg_pure</filename> compiles it with a libpure function that
+   accepts exactly one expression.  That keeps one function's interpreter state
+   private from the next in the same backend.
   </para>
 
   <caution>

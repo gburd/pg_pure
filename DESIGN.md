@@ -332,20 +332,17 @@ What follows from the table:
   it. `_PG_init` returns at once under `IsBinaryUpgrade`, as pg_cron's does.
 - **Function cache.** Entries are keyed by function oid and validated by
   the pg_proc row's xmin and tid, as PL/Perl does. A function is compiled
-  as `__pg_pure_<oid>_<n> a b = (<body>);`, with `<n>` new on every compile.
-  The parentheses keep a stray `;` from defining globals, and the body is
-  required to be a single expression: it is rejected at compile time if it
-  closes a bracket it did not open (the only way to escape the wrapping
-  parenthesis and reach the top level) or leaves one open, and also if it
-  holds anything that could hide a bracket from that check: a `#!` pragma,
-  inline code, a control character, an unterminated string or comment, or a
-  comment right after an operator. A `using` line may hold only module
-  names, and every argument name must be a Pure variable name, not an
-  operator or a constant.
-  In the prototype, the body `x; helper y = y+100` defined `helper` for
-  every other function in the backend. A replaced function's old rules are
-  cleared once no call of it is still running, because Pure appends new
-  rules rather than replacing old ones.
+  as the lambda `\a b -> (<body>)` by libpure's `pure_eval_expr()`, which
+  accepts exactly one expression and evaluates nothing if it gets anything
+  else. So a body cannot define a global that other functions would see. In
+  the prototype, the body `x; helper y = y+100` defined `helper` for every
+  other function in the backend. (Through 0.12.2 pg_pure compiled a named
+  rule with `pure_eval()` and had to prove from the text that the body could
+  not close its parenthesis, which two reviews got past.) The `using`
+  declarations at the top of a body are run before it. One may hold only
+  module names, and every argument name must be a Pure variable name, not
+  an operator or a constant. A replaced function's closure is freed once no
+  call of it is still running.
 - **Call state.** Everything a call needs (the interpreter, the stack base,
   the call's id, the error raised under it) lives in one per-call record
   that a nested call saves and restores, so a `pg_pure` function that calls
@@ -396,8 +393,8 @@ LLVM's references to libpure's copies, and at backend exit one LLVM tore down
 objects built by the other, so the backend died with SIGSEGV. One backend
 crash restarts every session.
 
-**Fixed in libpure** (fork `gburd/pure-lang`, branch `libpure-embeddable`,
-commit "Hide libpure's LLVM symbols ..."): the ELF `libpure.so` no longer
+**Fixed in libpure** (fork `gburd/pure-lang`, in release 0.68.1, commit
+"Hide libpure's LLVM symbols ..."): the ELF `libpure.so` no longer
 exports any `llvm::` symbol. This is automatic -- pg_pure links the fixed
 libpure and needs no change, and the "install PostgreSQL without its -jit
 package" workaround (old section 5a) is no longer required.
@@ -490,7 +487,7 @@ which runs clang), `eval` and `evalcmd`, and `using` of any file on disk. So
 untrusted Pure is as powerful as a C extension, and a trusted language must
 fence all of it off.
 
-**libpure provides a safe mode** (fork `libpure-embeddable`), and pg_pure uses
+**libpure provides a safe mode** (the fork's release 0.68.1), and pg_pure uses
 it for the trusted language. The API:
 
     int pure_is_safe(void);
@@ -539,10 +536,9 @@ process.
 
 The trusted language uses a single armed interpreter for all `pg_pure`
 functions in a backend. A function body cannot leak a top-level definition
-into that shared interpreter: the body is compiled as a single parenthesized
-expression and is rejected at definition time if it tries to escape that
-parenthesis to add a global rule (see section 4 and the escape tests in
-`sql/pg_pure.sql`). So the practical state-leak channel between trusted
+into that shared interpreter: libpure's parser accepts a body only if it is a
+single expression (see section 4 and the escape tests in `sql/pg_pure.sql`
+and `t/009_sandbox.pl`). So the practical state-leak channel between trusted
 functions is closed at compile time, not by isolating interpreters.
 
 One interpreter per effective SQL user (keyed by `GetUserId()`) remains as

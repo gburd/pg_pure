@@ -37,16 +37,16 @@
     "pure-lang": {
       "flake": false,
       "locked": {
-        "lastModified": 1798781728,
-        "narHash": "sha256-+YPGhjcnW7c6739TyQXM8Qr8pUa0uEsQY+BV8Igei0E=",
+        "lastModified": 1798827359,
+        "narHash": "sha256-72lx99Gr9Xyim9+9tmrGwvHGUMbruanz20IVYyv2wI4=",
         "owner": "gburd",
         "repo": "pure-lang",
-        "rev": "8147c7775524391de3b3623f6166307a5a3a811c",
+        "rev": "132a70a9c804522816728417e0929318a9c7c1ae",
         "type": "github"
       },
       "original": {
         "owner": "gburd",
-        "ref": "libpure-embeddable",
+        "ref": "pure-0.68.1",
         "repo": "pure-lang",
         "type": "github"
       }

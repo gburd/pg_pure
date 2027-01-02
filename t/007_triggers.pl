@@ -132,7 +132,7 @@ my ($rc3, $out3, $err3) = $node->psql(
 	q{CREATE FUNCTION tg_evil() RETURNS trigger LANGUAGE pg_pureu }
 	  . q{AS $P$ new); leaked = 42; (new $P$},
 	on_error_stop => 0);
-like($err3, qr/single expression/,
+like($err3, qr/cannot compile.*syntax error, unexpected ';'/s,
 	'a trigger body cannot close the wrapper and define a global');
 
 # --- BEFORE DELETE: any row lets the delete go ahead, sql::null skips it ---

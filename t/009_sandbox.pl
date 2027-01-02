@@ -27,6 +27,8 @@ my %attempt = (
 	'an operator glued to a comment' => q{E'x :://* */ 1); leaked = 1; (x'},
 	'lines with a control character' =>
 	  q{E'\n\020(chdir "a"\nx); leaked = 1; (x\n\020(chdir "a"))\n'},
+	'a second expression' => q{'x; leaked = 1'},
+	'a definition alone' => q{'let leaked = 1'},
 	'add_vardef' => q{$P$ add_vardef ('[leaked-->1]) $$ x $P$},
 	'add_fundef' => q{$P$ add_fundef ('[leaked-->1]) $$ x $P$});
 for my $how (sort keys %attempt)
@@ -40,6 +42,11 @@ for my $how (sort keys %attempt)
 my ($rc, $out, $err) = $node->psql('postgres',
 	q{CREATE FUNCTION q("x = 0; leaked = 1; g y" int) RETURNS int LANGUAGE pg_pure AS 'y'});
 like($err, qr/not a Pure variable name/, 'an argument name cannot carry Pure code');
+
+# "using namespace" would not reach the body, so it is refused, not ignored.
+($rc, $out, $err) = $node->psql('postgres',
+	q{CREATE FUNCTION q(x int) RETURNS int LANGUAGE pg_pure AS 'using namespace sql; x'});
+like($err, qr/may hold only module names/, 'using namespace is refused');
 
 # Raw memory: an integer must never become a pointer.
 for my $body ('str (pointerp (pointer 4096))', 'str (pointerp (pointer 4096L))',

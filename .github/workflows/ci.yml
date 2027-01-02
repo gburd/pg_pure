@@ -3,9 +3,9 @@ name: CI
 # Build pg_pure against the fork's libpure and run the regression suite on
 # PostgreSQL 17, 18 and 19.
 #
-# libpure is not packaged, so CI builds it from the fork
-# (github.com/gburd/pure-lang, branch libpure-embeddable) and caches the
-# install by the branch commit. The expensive part is the one-time libpure
+# CI builds libpure and its add-on modules from the fork
+# (github.com/gburd/pure-lang, the release tag in PURE_REF) and caches the
+# install by that tag. The expensive part is the one-time libpure
 # build, not pg_pure.
 #
 # The server is installed WITHOUT its LLVM JIT package (postgresql-NN-jit). A
@@ -25,7 +25,7 @@ concurrency:
 env:
   DEBIAN_FRONTEND: noninteractive
   LLVM_MAJOR: "21"
-  PURE_REF: libpure-embeddable
+  PURE_REF: pure-0.68.1
 
 jobs:
   test:
@@ -71,14 +71,7 @@ jobs:
             libgmp-dev libmpfr-dev libreadline-dev libgsl-dev libblas-dev \
             autoconf automake libtool bison flex pkg-config gcc make zip
 
-      # Cache the libpure install by its branch commit, so the ~2-minute build
-      # runs only when the fork advances.
-      - name: Resolve libpure commit
-        id: pure
-        run: |
-          SHA=$(git ls-remote https://github.com/gburd/pure-lang.git "refs/heads/${PURE_REF}" | cut -f1)
-          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-
+      # A release tag does not move, so the ~2-minute build runs once per tag.
       - name: Cache libpure
         id: purecache
         uses: actions/cache@v4
@@ -88,7 +81,7 @@ jobs:
           # from an older runner image can bind to a libgsl that is no longer
           # present (the gsl extern then fails to reduce). Bump the trailing
           # counter whenever the runner image's GSL/BLAS changes.
-          key: libpure-${{ steps.pure.outputs.sha }}-llvm${{ env.LLVM_MAJOR }}-${{ runner.os }}-mod1
+          key: libpure-${{ env.PURE_REF }}-llvm${{ env.LLVM_MAJOR }}-${{ runner.os }}-mod1
 
       - name: Build libpure (and the gsl module) from the fork
         if: steps.purecache.outputs.cache-hit != 'true'

@@ -17,11 +17,11 @@
  *					 plperlu analogue.
  *
  * A function body is a single Pure expression over the SQL argument names.
- * It is compiled once per backend as
- *		__pg_pure_<oid> a b = (<body>);
+ * It is compiled once per backend as the lambda
+ *		\a b -> (<body>)
  * cached per (oid, xmin, tid), and every call is a pure_appxv of the cached
- * closure. The parentheses around <body> keep a stray ';' in the body from
- * leaking a global definition into the interpreter.
+ * closure. pure_eval_expr() compiles it, which refuses anything but a single
+ * expression, so a body cannot define globals that other functions would see.
  *
  * Everything pg_pure adds to Pure lives in the "sql" namespace: sql::query,
  * sql::exec, sql::notice, sql::warning, sql::null, sql::error.
@@ -110,7 +110,6 @@ typedef struct CachedFunc
 	Oid			fn_oid;
 	TransactionId fn_xmin;
 	ItemPointerData fn_tid;
-	char		name[64];		/* the Pure function's name, never reused */
 	pure_expr  *fun;			/* the compiled closure, pure_new'd */
 	pure_interp *ip;			/* the interpreter it was compiled in */
 	int			use_count;		/* calls of it now on the stack */
@@ -124,7 +123,6 @@ typedef struct CachedFunc
 } CachedFunc;
 
 static CachedFunc *func_cache = NULL;
-static uint64 last_function_id = 0;
 
 /*
  * State of the pg_pure call now running. SQL run by a body can call pg_pure
@@ -227,15 +225,18 @@ call_pure(pure_expr *fun, int nargs, pure_expr **args, pure_expr **exc)
 	return res;
 }
 
-/* Evaluate Pure source. lasterr() is empty afterwards unless it failed. */
+/*
+ * Evaluate Pure source with pure_eval() or pure_eval_expr(). lasterr() is empty
+ * afterwards unless it failed.
+ */
 static pure_expr *
-eval_pure(const char *source)
+eval_pure(pure_expr *(*eval) (const char *), const char *source)
 {
 	pure_expr  *res;
 
 	clear_lasterr();
 	let_pure_run(true);
-	res = pure_eval(source);
+	res = eval(source);
 	let_pure_run(false);
 	return res;
 }
@@ -1272,7 +1273,7 @@ pure_to_numeric(pure_expr *x, Datum *d, bool *overflow)
 
 /*
  * Get the dimensions of a Pure matrix and return its number of elements, which
- * must not exceed limit. matrix_size() is no help: it wraps at 2^32.
+ * must not exceed limit.
  */
 static int
 matrix_elements(pure_expr *x, Size limit, int *rows, int *cols)
@@ -1556,7 +1557,7 @@ load_modules(bool trusted)
 		char	   *cmd = psprintf("using %s;", tok);
 		pure_expr  *x;
 
-		x = eval_pure(cmd);
+		x = eval_pure(pure_eval, cmd);
 		if (!x && *lasterr())
 			return psprintf("cannot load module \"%s\": %s", tok, lasterr());
 		if (x)
@@ -1599,7 +1600,7 @@ ensure_interp(bool trusted)
 				 errmsg("pg_pure: cannot create the Pure interpreter")));
 	pure_switch_interp(ip);
 
-	x = eval_pure("1+1");
+	x = eval_pure(pure_eval_expr, "1+1");
 	if (!x || !pure_is_int(x, &two) || two != 2)
 		problem = "the Pure prelude did not load; set PURELIB in the "
 			"server's environment to the directory holding prelude.pure";
@@ -1607,7 +1608,7 @@ ensure_interp(bool trusted)
 		pure_freenew(x);
 	if (!problem)
 	{
-		x = eval_pure(sql_prelude);
+		x = eval_pure(pure_eval, sql_prelude);
 		if (*lasterr())
 			problem = pstrdup(lasterr());
 		if (x)
@@ -1636,75 +1637,11 @@ ensure_interp(bool trusted)
 /* --- function cache ---------------------------------------------------- */
 
 /*
- * Return NULL if body is one Pure expression as far as its brackets show, else
- * what is wrong. A body is compiled as "name args = (body);", so to define
- * anything at top level, where the next function would see it, it must first
- * close that parenthesis. This follows libpure's lexer: a bracket in a string
- * or a comment does not count, and neither may be left open. Pragma lines,
- * inline code and lines with control characters are read by rules of their
- * own, so they are refused. So is a comment right after an operator, where the
- * lexer may take the slash as part of the operator.
- */
-static const char *
-check_body(const char *body)
-{
-	const char *p = body;
-	char		prev = ' ';		/* what the next token directly follows */
-	int			depth = 0;
-
-	while (*p)
-	{
-		if (p[0] == '/' && (p[1] == '/' || p[1] == '*'))
-		{
-			if (IS_HIGHBIT_SET(prev) ||
-				(prev > ' ' && !isalnum((unsigned char) prev) && !strchr("()[]{};,\"_", prev)))
-				return "the body has a comment right after an operator; put a space between them";
-			if (p[1] == '/')
-				p += strcspn(p, "\n");
-			else
-			{
-				p = strstr(p + 2, "*/");
-				if (!p)
-					return "the body leaves a comment open";
-				p += 2;
-			}
-			prev = ' ';
-		}
-		else if (*p == '"')
-		{
-			for (p++; *p != '"'; p++)
-			{
-				if (*p == '\0' || *p == '\n')
-					return "the body leaves a string open";
-				if (*p == '\\' && p[1])
-					p++;
-			}
-			p++;
-			prev = '"';
-		}
-		else if (strncmp(p, "%<", 2) == 0)
-			return "the body contains inline code";
-		else if (strncmp(p, "#!", 2) == 0 && (p == body || p[-1] == '\n'))
-			return "the body contains a #! pragma";
-		else if (((unsigned char) *p < ' ' && !strchr("\t\n\r\f\v", *p)) || *p == 0x7f)
-			return "the body contains a control character";
-		else
-		{
-			if (*p == '(' || *p == '[' || *p == '{')
-				depth++;
-			else if ((*p == ')' || *p == ']' || *p == '}') && --depth < 0)
-				return "the body closes a bracket it did not open";
-			prev = *p++;
-		}
-	}
-	return depth > 0 ? "the body leaves a bracket open" : NULL;
-}
-
-/*
  * If source starts with a "using ...;" declaration, return the text after it,
  * else NULL. Only names, commas and simple strings may appear before the
  * semicolon: a comment there could hide where the declaration ends. Sets *bad
- * if the declaration is not of that form.
+ * if the declaration is not of that form. "using namespace" is not: it would
+ * have no effect on the body, which is compiled separately.
  */
 static char *
 skip_using(char *source, bool *bad)
@@ -1715,7 +1652,11 @@ skip_using(char *source, bool *bad)
 	if (strncmp(p, "using", 5) != 0 || p[5] == '\0' || !strchr(" \t\r\n", p[5]))
 		return NULL;
 	*bad = true;
-	for (p += 5; *p != ';'; p++)
+	p += 5;
+	p += strspn(p, " \t\r\n");
+	if (strncmp(p, "namespace", 9) == 0 && strchr(" \t\r\n;", p[9]))
+		return NULL;
+	for (; *p != ';'; p++)
 	{
 		if (*p == '"')
 		{
@@ -1758,16 +1699,6 @@ is_parameter_name(const char *s)
 	return ok;
 }
 
-/* Drop a Pure function's rules. Must not ereport. */
-static void
-undefine(const char *name)
-{
-	char		cmd[80];
-
-	snprintf(cmd, sizeof cmd, "clear %s\n", name);
-	free(pure_evalcmd(cmd));
-}
-
 /* Must not ereport: leave_call() uses it while handling an ERROR. */
 static void
 free_function(CachedFunc *cf)
@@ -1782,69 +1713,62 @@ free_function(CachedFunc *cf)
 		}
 	pure_switch_interp(cf->ip);
 	pure_free(cf->fun);
-	undefine(cf->name);
 	pure_switch_interp(active);
 	MemoryContextDelete(cf->cxt);
 }
 
 /*
- * Compile source as the Pure function name with the given parameters, in the
- * active interpreter. what describes it in errors. The result is not in the
- * cache yet.
+ * Compile a function body with the given parameters, in the active interpreter.
+ * what describes it in errors. The result is not in the cache yet.
  */
 static CachedFunc *
-define_function(const char *lang, const char *what, const char *name,
-				const char *params, char *source)
+compile_function(const char *lang, const char *what, const char *params, char *source)
 {
-	StringInfoData def;
 	MemoryContext cxt;
 	CachedFunc *cf;
-	pure_expr  *fun;
-	const char *bad;
+	pure_expr  *fun = NULL;
 	bool		bad_using;
 	char	   *rest;
 
-	params = to_utf8(params);
 	source = to_utf8(source);
 
-	/* "using" declarations must stand at top level, before the definition. */
-	initStringInfo(&def);
-	while ((rest = skip_using(source, &bad_using)) != NULL)
+	/* "using" declarations are not part of the expression; run them first. */
+	clear_lasterr();
+	while (!*lasterr() && (rest = skip_using(source, &bad_using)) != NULL)
 	{
-		appendBinaryStringInfo(&def, source, rest - source);
-		appendStringInfoChar(&def, '\n');
+		pure_expr  *x = eval_pure(pure_eval, pnstrdup(source, rest - source));
+
+		if (x)
+			pure_freenew(x);
 		source = rest;
 	}
-	bad = bad_using ? "a using declaration may hold only module names" :
-		check_body(source);
-	if (bad)
-		ereport(ERROR,
-				(errcode(ERRCODE_SYNTAX_ERROR),
-				 errmsg("%s: %s must be a single expression", lang, what),
-				 errdetail("%s.", bad)));
-
-	/* The newline ends a // comment on the body's last line. */
-	appendStringInfo(&def, "%s %s = (%s\n);\n%s;", name, params, source, name);
-	fun = eval_pure(def.data);
+	if (!*lasterr())
+	{
+		if (bad_using)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("%s: cannot compile %s", lang, what),
+					 errdetail("A using declaration may hold only module names.")));
+		/* The newline ends a // comment on the body's last line. */
+		fun = eval_pure(pure_eval_expr,
+						psprintf("\\%s -> (%s\n)", to_utf8(params), source));
+	}
 	if (!fun || *lasterr())
 	{
 		char	   *e = *lasterr() ? pstrdup(from_utf8(lasterr())) : "no value";
 
 		if (fun)
 			pure_freenew(fun);
-		undefine(name);
 		ereport(ERROR,
 				(errcode(ERRCODE_SYNTAX_ERROR),
 				 errmsg("%s: cannot compile %s", lang, what),
 				 errdetail("%s", e)));
 	}
-	pfree(def.data);
 
 	cxt = AllocSetContextCreate(TopMemoryContext, "pg_pure function",
 								ALLOCSET_SMALL_SIZES);
 	cf = MemoryContextAllocZero(cxt, sizeof(CachedFunc));
 	cf->cxt = cxt;
-	strlcpy(cf->name, name, sizeof cf->name);
 	cf->ip = pure_current_interp();
 	cf->fun = pure_new(fun);
 	return cf;
@@ -1869,7 +1793,6 @@ get_function(const char *lang, Oid fn_oid)
 	int			nargs;
 	bool		is_trigger;
 	StringInfoData params;
-	char		name[64];
 
 	tup = SearchSysCache1(PROCOID, ObjectIdGetDatum(fn_oid));
 	if (!HeapTupleIsValid(tup))
@@ -1924,11 +1847,10 @@ get_function(const char *lang, Oid fn_oid)
 	else if (nargs == 0)
 		appendStringInfoString(&params, "()");
 
-	snprintf(name, sizeof name, "__pg_pure_%u_" UINT64_FORMAT, fn_oid, ++last_function_id);
-	cf = define_function(lang, psprintf("function \"%s\"", NameStr(proc->proname)),
-						 name, params.data,
-						 TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tup,
-																	Anum_pg_proc_prosrc)));
+	cf = compile_function(lang, psprintf("function \"%s\"", NameStr(proc->proname)),
+						  params.data,
+						  TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tup,
+																	 Anum_pg_proc_prosrc)));
 	cf->fn_oid = fn_oid;
 	cf->fn_xmin = HeapTupleHeaderGetRawXmin(tup->t_data);
 	cf->fn_tid = tup->t_self;
@@ -2281,10 +2203,8 @@ call_inline(const char *lang, FunctionCallInfo fcinfo)
 	CachedFunc *cf;
 	pure_expr  *arg,
 			   *res;
-	char		name[64];
 
-	snprintf(name, sizeof name, "__pg_pure_do_" UINT64_FORMAT, ++last_function_id);
-	cf = define_function(lang, "DO block", name, "()", pstrdup(block->source_text));
+	cf = compile_function(lang, "DO block", "()", pstrdup(block->source_text));
 	cf->stale = true;
 	cf->use_count = 1;
 	current.func = cf;
@@ -2410,10 +2330,9 @@ _PG_init(void)
 				pure_expr  *w;
 
 				pure_switch_interp(ensure_interp(t == 1)->ip);
-				w = eval_pure("__pg_pure_warm x y = (x*y+1); __pg_pure_warm 6 7;");
+				w = eval_pure(pure_eval_expr, "(\\x y -> x*y+1) 6 7");
 				if (w)
 					pure_freenew(w);
-				undefine("__pg_pure_warm");
 			}
 		}
 		PG_CATCH();

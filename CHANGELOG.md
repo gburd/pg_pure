@@ -4,6 +4,44 @@ All notable changes to pg_pure are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions are
 [semantic](https://semver.org/).
 
+## [0.13.0] - 2027-01-02
+
+pg_pure now needs libpure 0.68.1, the fork's first release
+(https://github.com/gburd/pure-lang/releases/tag/pure-0.68.1), and does not
+build with older versions.  Install libpure and its modules first, then
+rebuild pg_pure.  The SQL version stays 0.2, so there is no `ALTER EXTENSION`
+to run.
+
+### Security
+- `gsl::linalg::cholesky_solve` on an empty system ended the backend, which
+  restarts every session.  A trusted body could do that on a server whose
+  `pg_pure.using` lists `gsl::linalg`.  It is now an error.  The fix is in
+  libpure 0.68.1.
+
+### Changed
+- libpure's parser now decides whether a body is a single expression
+  (`pure_eval_expr()`).  pg_pure used to work that out from the text, and two
+  reviews found ways past it.  The message for a body that is not one
+  expression is now the parser's syntax error.
+- `using namespace ...;` at the top of a body is refused.  It could not reach
+  the body now that the two are compiled separately.  Write the full name,
+  such as `sql::query`.
+- CI, the Release workflow and the Nix flake build libpure from the release
+  tag instead of the tip of a branch.
+- Speed is about the same as 0.12.2 on PostgreSQL 18 (c7i.4xlarge, old and new
+  builds interleaved): the `hsum` benchmark is 4 to 5% slower, `fib` 2%
+  slower, and a backend's first call 3 to 12% faster.  The figures in the
+  README are still those of 0.12.2.
+
+### Fixed
+- A comment right after an operator (`x+/* one */1`) works again; 0.12.2
+  refused it.
+- A body can hold about twice as many terms in one sum, or levels of nesting,
+  before it is refused as too deep: about 1800 instead of 900 with the default
+  `max_stack_depth`.
+- The manual and the README showed `using gsl::matrix;` in a trusted function,
+  which is refused there.  The example now uses `pg_pureu`.
+
 ## [0.12.2] - 2027-01-01
 
 This release fixes what a review of 0.12.1, and a second review of the fixes
